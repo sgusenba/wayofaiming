@@ -4,9 +4,10 @@ name: build
 #
 # - test + build: every push and pull request.
 # - release: after test and build succeed on a push to main (i.e. a merged
-#   pull request), bump the patch version, build the exe with that version,
-#   commit + tag it (vX.Y.Z) and publish a GitHub release. The program's
-#   updater installs the newest release automatically.
+#   pull request), take the next version (last vX.Y.Z tag, patch + 1),
+#   build the exe with it, and publish a GitHub release tagged vX.Y.Z on
+#   the merged commit. Nothing is pushed to main, so branch rules don't
+#   get in the way. The program's updater installs the newest release.
 
 on:
   push:
@@ -55,7 +56,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     permissions:
-      contents: write # push the version commit + tag, create the release
+      contents: write # create the tag and the release
     # One release at a time, in merge order; never cancel a running one.
     concurrency:
       group: release
@@ -63,30 +64,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
           fetch-depth: 0 # tags are needed to find the last released version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # If the version in Cargo.toml is already released, bump the patch
-      # number. If someone raised it by hand (e.g. to 0.2.0 for a bigger
-      # change) and it has no tag yet, release it as it is.
+      # The released versions are the vX.Y.Z tags; nothing is committed to
+      # main. Next version = last tag with the patch number raised, unless
+      # Cargo.toml was raised by hand above it (e.g. to 0.2.0), then that.
       - name: Next version
         id: version
         shell: bash
         run: |
-          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
-          if git rev-parse -q --verify "refs/tags/v$current" >/dev/null; then
-            IFS=. read -r major minor patch <<< "$current"
-            next="$major.$minor.$((patch + 1))"
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          last=$(git tag -l 'v*' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sed 's/^v//' | sort -V | tail -n1)
+          if [[ -z $last ]]; then
+            next=$cargo_version
           else
-            next="$current"
+            IFS=. read -r major minor patch <<< "$last"
+            next="$major.$minor.$((patch + 1))"
+            highest=$(printf '%s\n%s\n' "$next" "$cargo_version" | sort -V | tail -n1)
+            next=$highest
           fi
-          echo "Releasing $next (Cargo.toml had $current)"
+          echo "Releasing $next (last release: ${last:-none}, Cargo.toml: $cargo_version)"
+          # Only in this checkout, so the exe reports the released version.
           sed -i "0,/^version = \".*\"$/s//version = \"$next\"/" Cargo.toml
           echo "version=$next" >> "$GITHUB_OUTPUT"
 
-      # Also updates the workspace crates' versions in Cargo.lock.
       - run: cargo build --release -p wayofaiming
 
       - name: Package
@@ -100,20 +103,7 @@ jobs:
           $hash = (Get-FileHash release/wayofaiming.exe -Algorithm SHA256).Hash.ToLower()
           Set-Content -NoNewline -Path release/wayofaiming.exe.sha256 -Value "$hash  wayofaiming.exe"
 
-      - name: Commit and tag version
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          if ! git diff --cached --quiet; then
-            git commit -m "Release v$VERSION [skip ci]"
-          fi
-          git tag "v$VERSION"
-          git push origin HEAD:main "v$VERSION"
-
+      # Creates the tag vX.Y.Z on the merged commit and the release.
       - name: Publish release
         shell: bash
         env:
@@ -121,8 +111,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           gh release create "v$VERSION" \
+            --target "$GITHUB_SHA" \
+            --title "wayofaiming $VERSION" \
+            --generate-notes \
             release/wayofaiming-windows-x64.zip \
             release/wayofaiming.exe \
-            release/wayofaiming.exe.sha256 \
-            --title "wayofaiming $VERSION" \
-            --generate-notes
+            release/wayofaiming.exe.sha256

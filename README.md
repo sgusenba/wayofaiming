@@ -79,15 +79,15 @@ Windows):
 
 1. Every push and pull request runs the tests, clippy and a release build.
 2. When a pull request is merged into `main` and these succeed, the
-   *release* job takes the version from `Cargo.toml`, raises the patch
-   number (`0.1.4` → `0.1.5`) if that version was already released, builds
-   the exe with it, commits `Release vX.Y.Z [skip ci]` to `main`, tags
-   `vX.Y.Z` and publishes a GitHub release with the zip, the exe and its
-   checksum.
+   *release* job takes the last released version (the highest `vX.Y.Z`
+   tag), raises the patch number (`0.1.4` → `0.1.5`), builds the exe with
+   that version and publishes a GitHub release tagged `vX.Y.Z` on the merged
+   commit, with the zip, the exe and its checksum. Nothing is committed to
+   `main`, so branch rules (required checks) don't block it.
 3. For a minor or major step, set the new version (e.g. `0.2.0`) in the
-   workspace `Cargo.toml` in your pull request; it is released as is.
-
-Pull from `main` after a merge, since the workflow adds the version commit.
+   workspace `Cargo.toml` in your pull request; if it is above the last
+   release it is used as is. Otherwise `Cargo.toml` can stay unchanged; the
+   released exe always reports the tag's version.
 
 ## Hardware notes
 
