@@ -93,7 +93,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist, release | Out-Null
-          Copy-Item target/release/wayofaiming.exe dist/, release/
+          Copy-Item target/release/wayofaiming.exe dist/
+          Copy-Item target/release/wayofaiming.exe release/
           Copy-Item README.md dist/
           Compress-Archive -Path dist/* -DestinationPath release/wayofaiming-windows-x64.zip
           $hash = (Get-FileHash release/wayofaiming.exe -Algorithm SHA256).Hash.ToLower()
