@@ -16,11 +16,15 @@ pub struct ShotDetectorConfig {
     pub refractory: f64,
     /// Time constant (s) of the background noise estimate.
     pub noise_time_constant: f64,
+    /// High-pass cut-off (Hz) applied before detection, or `None`. A trigger
+    /// click is mostly high frequencies, while hum, fans and voices are low,
+    /// so filtering makes quiet (e.g. electronic) triggers stand out.
+    pub highpass_hz: Option<f64>,
 }
 
 impl Default for ShotDetectorConfig {
     fn default() -> Self {
-        Self { threshold: 0.25, min_snr: 8.0, refractory: 1.0, noise_time_constant: 0.5 }
+        Self { threshold: 0.25, min_snr: 8.0, refractory: 1.0, noise_time_constant: 0.5, highpass_hz: None }
     }
 }
 
@@ -31,13 +35,25 @@ pub struct ShotDetector {
     noise_power: f32,
     last_shot: Option<f64>,
     samples_seen: u64,
-    /// Peak level of the most recently processed block (for a level meter).
+    /// Peak level of the most recently processed block (for a level meter),
+    /// after the high-pass filter if one is enabled.
     pub last_peak: f32,
+    hp_prev_in: f32,
+    hp_prev_out: f32,
 }
 
 impl ShotDetector {
     pub fn new(config: ShotDetectorConfig, sample_rate: f64) -> Self {
-        Self { config, sample_rate, noise_power: 1e-6, last_shot: None, samples_seen: 0, last_peak: 0.0 }
+        Self {
+            config,
+            sample_rate,
+            noise_power: 1e-6,
+            last_shot: None,
+            samples_seen: 0,
+            last_peak: 0.0,
+            hp_prev_in: 0.0,
+            hp_prev_out: 0.0,
+        }
     }
 
     /// Processes a block of mono samples whose first sample was captured at
@@ -45,8 +61,22 @@ impl ShotDetector {
     pub fn process(&mut self, samples: &[f32], t0: f64) -> Vec<f64> {
         let mut shots = Vec::new();
         let alpha = (1.0 / (self.config.noise_time_constant * self.sample_rate)) as f32;
+        // First-order high-pass: y[n] = a * (y[n-1] + x[n] - x[n-1]).
+        let hp_alpha = self.config.highpass_hz.map(|fc| {
+            let rc = 1.0 / (2.0 * std::f64::consts::PI * fc);
+            (rc / (rc + 1.0 / self.sample_rate)) as f32
+        });
         let mut peak = 0.0f32;
-        for (i, &s) in samples.iter().enumerate() {
+        for (i, &x) in samples.iter().enumerate() {
+            let s = match hp_alpha {
+                Some(a) => {
+                    let y = a * (self.hp_prev_out + x - self.hp_prev_in);
+                    self.hp_prev_in = x;
+                    self.hp_prev_out = y;
+                    y
+                }
+                None => x,
+            };
             let t = t0 + i as f64 / self.sample_rate;
             let a = s.abs();
             peak = peak.max(a);
@@ -122,6 +152,25 @@ mod tests {
         let shots = det.process(&buf, 0.0);
         assert_eq!(shots.len(), 2, "{shots:?}");
         assert!((shots[1] - 3.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn highpass_finds_quiet_click_under_loud_hum() {
+        // 50 Hz hum at 0.3 hides a click of 0.08 without filtering.
+        let n = SR as usize * 3;
+        let mut buf: Vec<f32> = (0..n).map(|i| 0.3 * (2.0 * std::f32::consts::PI * 50.0 * i as f32 / SR as f32).sin()).collect();
+        let at = (SR * 2.0) as usize;
+        for (k, s) in buf[at..].iter_mut().take(400).enumerate() {
+            *s += 0.08 * (-(k as f32) / 40.0).exp() * if k % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        let cfg = ShotDetectorConfig { threshold: 0.03, ..Default::default() };
+        let mut plain = ShotDetector::new(cfg.clone(), SR);
+        assert!(plain.process(&buf, 0.0).is_empty());
+
+        let mut filtered = ShotDetector::new(ShotDetectorConfig { highpass_hz: Some(2000.0), ..cfg }, SR);
+        let shots = filtered.process(&buf, 0.0);
+        assert_eq!(shots.len(), 1, "{shots:?}");
+        assert!((shots[0] - 2.0).abs() < 0.001, "{shots:?}");
     }
 
     #[test]

@@ -69,7 +69,42 @@ GitHub release automatically (`.github/workflows/build.yml`).
 - **Frame rate**: higher is better for trace detail. Use `--width --height
   --fps` to request a mode; the side panel shows the actual rate.
 - **Microphone**: the camera's built-in mic works. Adjust *shot threshold*
-  until the meter only goes red on the shot / trigger click.
+  (white line in the meter, dB scale) until the meter only goes red on the
+  shot / trigger click.
+
+## Quiet (electronic) triggers in dry fire
+
+An electronic trigger in dry-fire mode makes almost no sound. Options, best
+first:
+
+1. **Microphone close to the trigger** (clip-on/lavalier mic or a cheap piezo
+   contact mic taped to the stock) plus **Quiet trigger filter**: a 2 kHz
+   high-pass that removes hum, fans and voices so the faint click stands
+   out. Then lower *shot threshold* (it now goes down to 0.002) until the
+   click just crosses the white line.
+2. **Shot key**: any key registers a shot. Click *Shot key*, then press the
+   key. A USB foot switch or a presenter remote (they send PageDown, F5,
+   etc.) works as a hands-free release button. The shot time is when the
+   key arrives (within one screen frame), so it is a little less exact than
+   the microphone. The program window must have focus.
+
+## Aim point in the camera image (calibration shots)
+
+A camera on the barrel never looks exactly where the sights point, so with
+the sights on the centre the target appears somewhere off the image centre,
+e.g. in the lower third. The **aim point** (green cross in the camera
+preview) is where the target centre appears when you are aimed correctly.
+
+- **Calibration shots**: press *Calibration shots*, aim at the centre with
+  your sights and release 3 (1-10) times. At each shot the program records
+  where it sees the target centre at that moment; the mean becomes the
+  aim point. These shots are not scored. The millimetre offset is reset,
+  since the aim point now does the zeroing.
+- **By hand**: click into the camera preview, enter X/Y in % with two
+  decimals, or move it one camera pixel at a time with the arrow buttons.
+
+The whole black must stay inside the image, so the aim point should not be
+too close to an edge.
 
 ## Build and run
 
@@ -115,9 +150,10 @@ cargo build --release --target x86_64-pc-windows-gnu -p wayofaiming
 1. **Video latency**: audio arrives faster than video. Shots will look
    "late" in the trace if the latency is too low. Start at 50 ms and adjust
    the slider; a better USB camera usually needs less.
-2. **Zero**: the camera axis is not the bore axis. Shoot a group of 5 with a
-   zeroed gun, then press *Centre group*. (Matching real hits on paper is
-   planned.)
+2. **Aim point**: use *Calibration shots* (see above) with the sights on
+   the centre.
+3. **Fine zero** (optional): shoot a group of 5 with a zeroed gun, then press
+   *Centre group*. This shifts in millimetres on top of the aim point.
 
 ## Status / next steps
 

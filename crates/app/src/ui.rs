@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
-use wayofaiming_core::detect::MarkDetection;
-use wayofaiming_core::session::{AimSample, Session, SessionConfig, Shot};
+use wayofaiming_core::detect::{aim_point_radii_at, MarkDetection};
+use wayofaiming_core::session::{AimPointCalibration, AimSample, Session, SessionConfig, Shot};
 use wayofaiming_core::storage::{self, SessionRecord, SessionSummary, Settings};
 use wayofaiming_core::target::TargetSpec;
 
@@ -74,6 +74,14 @@ pub struct App {
     preview: Option<TextureHandle>,
     preview_size: [usize; 2],
     last_mark: Option<MarkDetection>,
+    /// Size in pixels of the last camera frame.
+    frame_size: [usize; 2],
+    /// Running aim point calibration; while set, shots go here instead of the session.
+    calibration: Option<AimPointCalibration>,
+    /// Aim point before the running calibration, restored on cancel.
+    aim_before_calibration: [f64; 2],
+    /// Waiting for the user to press the key to use as shot key.
+    learning_key: bool,
     audio_level: f32,
     status: Vec<String>,
     fps: FpsCounter,
@@ -100,7 +108,7 @@ impl App {
             ctx,
             rx,
             tx,
-            threshold: SharedThreshold::new(settings.shot_threshold),
+            threshold: SharedThreshold::new(settings.shot_threshold, settings.mic_highpass),
             settings_path: options.data_dir.join("settings.json"),
             export_dir: dirs::document_dir().unwrap_or_else(|| options.data_dir.clone()),
             saved: storage::list_sessions(&sessions_dir),
@@ -123,6 +131,10 @@ impl App {
             preview: None,
             preview_size: [0, 0],
             last_mark: None,
+            frame_size: [0, 0],
+            calibration: None,
+            aim_before_calibration: [0.5, 0.5],
+            learning_key: false,
             audio_level: 0.0,
             status: Vec::new(),
             fps: FpsCounter::default(),
@@ -171,6 +183,7 @@ impl App {
 
     fn save_settings(&mut self) {
         self.settings.shot_threshold = self.threshold.get();
+        self.settings.mic_highpass = self.threshold.highpass();
         self.settings.video_latency = self.live.config.video_latency;
         self.settings.offset = self.live.offset;
         self.settings.target = self.live.spec.name.to_string();
@@ -221,13 +234,20 @@ impl App {
         let shots_before = self.live.shots().len();
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                Event::Frame { t, aim, mark } => {
+                Event::Frame { t, size, mark } => {
+                    let [w, h] = size.map(|v| v as f64);
+                    let aim_px = [self.settings.aim_point[0] * w, self.settings.aim_point[1] * h];
                     let r = self.live.spec.black_radius;
+                    let aim = mark.map(|m| aim_point_radii_at(&m, aim_px));
                     self.live.push_frame(t, aim.map(|a| [a[0] * r, a[1] * r]));
+                    if let Some(c) = &mut self.calibration {
+                        c.push_frame(t, mark.map(|m| [m.center[0] / w, m.center[1] / h]));
+                    }
                     self.last_mark = mark;
+                    self.frame_size = size;
                     self.fps.tick(t);
                 }
-                Event::Shot { t } => self.live.push_shot(t),
+                Event::Shot { t } => self.register_shot(t),
                 Event::AudioLevel(l) => self.audio_level = self.audio_level.max(l),
                 Event::Preview { width, height, gray } => {
                     let img = egui::ColorImage::from_gray([width, height], &gray);
@@ -240,12 +260,49 @@ impl App {
                 Event::Status(s) => self.log(s),
             }
         }
+        self.update_calibration();
         if self.live.shots().len() > shots_before {
             self.save_live();
             if self.review.is_none() {
                 self.selected = Some(self.live.shots().len() - 1);
                 self.replay = None;
             }
+        }
+    }
+
+    /// A shot from the microphone or the shot key.
+    fn register_shot(&mut self, t: f64) {
+        match &mut self.calibration {
+            Some(c) => c.push_shot(t),
+            None => self.live.push_shot(t),
+        }
+    }
+
+    // ----- aim point calibration ----------------------------------------
+
+    fn start_calibration(&mut self) {
+        let config = SessionConfig { video_latency: self.live.config.video_latency, ..Default::default() };
+        self.calibration = Some(AimPointCalibration::new(config, self.settings.calibration_shots));
+        self.aim_before_calibration = self.settings.aim_point;
+        self.back_to_live();
+    }
+
+    /// Moves the aim point after each calibration shot and finishes when done.
+    fn update_calibration(&mut self) {
+        let Some(c) = &self.calibration else { return };
+        if let Some(p) = c.result() {
+            self.settings.aim_point = p;
+        }
+        let missed = c.points().filter(|p| p.is_none()).count();
+        if c.is_complete() {
+            let p = self.settings.aim_point;
+            self.calibration = None;
+            // The aim point now does the zeroing; an old offset would double it.
+            self.live.offset = [0.0, 0.0];
+            self.save_settings();
+            self.log(format!("Aim point calibrated: {:.2} %, {:.2} %", p[0] * 100.0, p[1] * 100.0));
+        } else if missed > 0 && self.status.last().is_none_or(|s| !s.starts_with("Calibration shot without")) {
+            self.log("Calibration shot without target in view, ignored");
         }
     }
 
@@ -277,6 +334,30 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
+        }
+        if self.learning_key {
+            let key = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, repeat: false, .. } => Some(*key),
+                    _ => None,
+                })
+            });
+            if let Some(key) = key {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+                self.learning_key = false;
+                if key != egui::Key::Escape {
+                    self.settings.shot_key = Some(key.name().to_string());
+                    self.save_settings();
+                }
+            }
+            return;
+        }
+        // Shot key first, and consumed, so it never also clicks a focused
+        // button or starts a replay.
+        if let Some(key) = self.settings.shot_key.as_deref().and_then(egui::Key::from_name) {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                self.register_shot(clock::now());
+            }
         }
         let n = self.view().shots().len();
         let (space, left, right) = ctx.input(|i| {
@@ -387,13 +468,52 @@ impl App {
             ui.label("Level");
             let thr = self.threshold.get();
             let col = if self.audio_level > thr { Color32::from_rgb(200, 60, 60) } else { Color32::from_rgb(60, 140, 60) };
-            ui.add(egui::ProgressBar::new(self.audio_level.min(1.0)).desired_width(150.0).fill(col));
+            // dB scale, so quiet clicks are visible too.
+            let (resp, painter) = ui.allocate_painter(Vec2::new(180.0, 14.0), Sense::hover());
+            let r = resp.rect;
+            painter.rect_filled(r, 2.0, Color32::from_gray(50));
+            let fill = Rect::from_min_size(r.min, Vec2::new(r.width() * level_fraction(self.audio_level), r.height()));
+            painter.rect_filled(fill, 2.0, col);
+            let x = r.left() + r.width() * level_fraction(thr);
+            painter.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], Stroke::new(2.0, Color32::WHITE));
+            ui.small(format!("{:.0} dB", 20.0 * self.audio_level.max(1e-4).log10()));
         });
         // Peak-hold meter that decays each frame.
         self.audio_level *= 0.9;
 
         let mut thr = self.threshold.get();
-        let thr_changed = ui.add(egui::Slider::new(&mut thr, 0.02..=1.0).text("shot threshold")).changed();
+        let thr_changed = ui
+            .add(egui::Slider::new(&mut thr, 0.002..=1.0).logarithmic(true).text("shot threshold"))
+            .on_hover_text("White line in the meter. Set it just above the level you see while holding still.")
+            .changed();
+        let mut hp = self.threshold.highpass();
+        let hp_changed = ui
+            .checkbox(&mut hp, "Quiet trigger filter")
+            .on_hover_text("High-pass filter: ignores hum, fans and voices so the faint click of an electronic trigger stands out. Then lower the threshold.")
+            .changed();
+        if hp_changed {
+            self.threshold.set_highpass(hp);
+            self.save_settings();
+        }
+        ui.horizontal(|ui| {
+            ui.label("Shot key");
+            let text = if self.learning_key {
+                "press a key… (Esc: cancel)".to_string()
+            } else {
+                self.settings.shot_key.clone().unwrap_or_else(|| "none".into())
+            };
+            if ui
+                .button(text)
+                .on_hover_text("A key that registers a shot, e.g. a USB foot switch or presenter remote (they send a key). Click, then press the key.")
+                .clicked()
+            {
+                self.learning_key = true;
+            }
+            if self.settings.shot_key.is_some() && ui.small_button("✖").on_hover_text("No shot key").clicked() {
+                self.settings.shot_key = None;
+                self.save_settings();
+            }
+        });
         let mut latency_ms = self.live.config.video_latency * 1000.0;
         let lat_changed = ui.add(egui::Slider::new(&mut latency_ms, 0.0..=300.0).text("video latency ms")).changed();
         if thr_changed || lat_changed {
@@ -446,6 +566,70 @@ impl App {
         });
         let o = self.view().offset;
         ui.label(format!("Calibration offset: {:+.1}, {:+.1} mm", o[0], o[1]));
+
+        ui.separator();
+        self.aim_point_section(ui);
+    }
+
+    fn aim_point_section(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Aim point in the camera image");
+        ui.small("Where the target centre appears in the camera image while your sights are on the centre (green cross in the preview).");
+        if let Some(c) = &self.calibration {
+            let done = c.usable();
+            ui.colored_label(
+                Color32::from_rgb(240, 200, 40),
+                format!("Calibration shot {} of {}: aim at the centre with your sights and release.", done + 1, c.wanted),
+            );
+            if ui.button("Cancel calibration").clicked() {
+                self.calibration = None;
+                self.settings.aim_point = self.aim_before_calibration;
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(self.review.is_none(), |ui| {
+                    if ui
+                        .button("Calibration shots")
+                        .on_hover_text("Aim at the centre with your sights and release; the program puts the aim point where it sees the target at each shot. These shots are not scored.")
+                        .clicked()
+                    {
+                        self.start_calibration();
+                    }
+                });
+                ui.add(egui::DragValue::new(&mut self.settings.calibration_shots).range(1..=10).suffix(" shots"));
+            });
+        }
+
+        let mut p = self.settings.aim_point.map(|v| v * 100.0);
+        let [w, h] = self.frame_size.map(|v| v.max(1) as f64);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("X");
+            changed |= ui.add(egui::DragValue::new(&mut p[0]).range(0.0..=100.0).speed(0.05).max_decimals(2).suffix(" %")).changed();
+            ui.label("Y");
+            changed |= ui.add(egui::DragValue::new(&mut p[1]).range(0.0..=100.0).speed(0.05).max_decimals(2).suffix(" %")).changed();
+        });
+        ui.horizontal(|ui| {
+            // One camera pixel per click.
+            let (sx, sy) = (100.0 / w, 100.0 / h);
+            for (label, d) in [("⬅", [-sx, 0.0]), ("➡", [sx, 0.0]), ("⬆", [0.0, -sy]), ("⬇", [0.0, sy])] {
+                if ui.button(label).on_hover_text("Move by one camera pixel").clicked() {
+                    p = [p[0] + d[0], p[1] + d[1]];
+                    changed = true;
+                }
+            }
+            if ui.button("Image centre").clicked() {
+                p = [50.0, 50.0];
+                changed = true;
+            }
+        });
+        if changed {
+            self.settings.aim_point = p.map(|v| v.clamp(0.0, 100.0) / 100.0);
+            self.save_settings();
+        }
+        if self.frame_size[0] > 0 {
+            let a = self.settings.aim_point;
+            ui.small(format!("= pixel {:.1}, {:.1} of {}×{}. Click into the preview to place it.", a[0] * w, a[1] * h, w, h));
+        }
     }
 
     fn shots_section(&mut self, ui: &mut egui::Ui) {
@@ -567,7 +751,7 @@ impl App {
         self.log(msg);
     }
 
-    fn preview(&self, ui: &mut egui::Ui) {
+    fn preview(&mut self, ui: &mut egui::Ui) {
         let Some(tex) = &self.preview else {
             ui.label("No camera image yet.");
             return;
@@ -575,19 +759,36 @@ impl App {
         let [w, h] = self.preview_size;
         let width = ui.available_width().min(640.0);
         let size = Vec2::new(width, width * h as f32 / w.max(1) as f32);
-        let (resp, painter) = ui.allocate_painter(size, Sense::hover());
+        let (resp, painter) = ui.allocate_painter(size, Sense::click());
         let rect = resp.rect;
         painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         let scale = rect.width() / w.max(1) as f32;
-        // Crosshair at the image centre = aim point.
-        let c = rect.center();
-        let red = Stroke::new(1.0, Color32::RED);
-        painter.line_segment([c - Vec2::X * 10.0, c + Vec2::X * 10.0], red);
-        painter.line_segment([c - Vec2::Y * 10.0, c + Vec2::Y * 10.0], red);
+        let at = |f: [f64; 2]| rect.min + Vec2::new(f[0] as f32 * rect.width(), f[1] as f32 * rect.height());
         if let Some(m) = self.last_mark {
             let mc = rect.min + Vec2::new(m.center[0] as f32, m.center[1] as f32) * scale;
-            painter.circle_stroke(mc, m.radius as f32 * scale, Stroke::new(2.0, Color32::GREEN));
+            painter.circle_stroke(mc, m.radius as f32 * scale, Stroke::new(2.0, Color32::from_rgb(255, 160, 0)));
+            painter.circle_filled(mc, 2.5, Color32::from_rgb(255, 160, 0));
         }
+        // Calibration shots so far.
+        if let Some(c) = &self.calibration {
+            for p in c.points().flatten() {
+                painter.circle_stroke(at(p), 4.0, Stroke::new(1.5, Color32::from_rgb(240, 200, 40)));
+            }
+        }
+        // Crosshair at the aim point (where the target centre should be).
+        let c = at(self.settings.aim_point);
+        let green = Stroke::new(1.5, Color32::from_rgb(40, 230, 90));
+        let faint = Stroke::new(0.5, green.color.gamma_multiply(0.5));
+        painter.line_segment([Pos2::new(rect.left(), c.y), Pos2::new(rect.right(), c.y)], faint);
+        painter.line_segment([Pos2::new(c.x, rect.top()), Pos2::new(c.x, rect.bottom())], faint);
+        painter.line_segment([c - Vec2::X * 12.0, c + Vec2::X * 12.0], green);
+        painter.line_segment([c - Vec2::Y * 12.0, c + Vec2::Y * 12.0], green);
+        if let Some(pos) = resp.clicked().then(|| resp.interact_pointer_pos()).flatten() {
+            let f = (pos - rect.min) / rect.size();
+            self.settings.aim_point = [f64::from(f.x.clamp(0.0, 1.0)), f64::from(f.y.clamp(0.0, 1.0))];
+            self.save_settings();
+        }
+        resp.on_hover_text("Click to place the aim point (green cross). Orange: detected target.");
     }
 
     // ----- target view ---------------------------------------------------
@@ -669,6 +870,11 @@ impl App {
             painter.galley(pos, galley, Color32::WHITE);
         }
     }
+}
+
+/// Meter position (0..1) of a level on a -60..0 dB scale.
+fn level_fraction(level: f32) -> f32 {
+    ((20.0 * level.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
 /// Trace colour by time relative to the shot.

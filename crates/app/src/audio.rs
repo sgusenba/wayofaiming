@@ -1,7 +1,7 @@
 //! Microphone input: runs the shot detector inside the audio callback and
 //! sends shot times (on the shared clock) to the UI.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -13,19 +13,31 @@ use wayofaiming_core::shot::{ShotDetector, ShotDetectorConfig};
 use crate::clock;
 use crate::Event;
 
-/// Detector threshold shared with the UI (f32 bits), so it can be tuned live.
+/// Cut-off of the optional high-pass filter (Hz).
+pub const HIGHPASS_HZ: f64 = 2000.0;
+
+/// Detector settings shared with the UI, so they can be tuned live.
 #[derive(Clone)]
-pub struct SharedThreshold(Arc<AtomicU32>);
+pub struct SharedThreshold {
+    threshold: Arc<AtomicU32>,
+    highpass: Arc<AtomicBool>,
+}
 
 impl SharedThreshold {
-    pub fn new(v: f32) -> Self {
-        Self(Arc::new(AtomicU32::new(v.to_bits())))
+    pub fn new(v: f32, highpass: bool) -> Self {
+        Self { threshold: Arc::new(AtomicU32::new(v.to_bits())), highpass: Arc::new(AtomicBool::new(highpass)) }
     }
     pub fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
+        f32::from_bits(self.threshold.load(Ordering::Relaxed))
     }
     pub fn set(&self, v: f32) {
-        self.0.store(v.to_bits(), Ordering::Relaxed);
+        self.threshold.store(v.to_bits(), Ordering::Relaxed);
+    }
+    pub fn highpass(&self) -> bool {
+        self.highpass.load(Ordering::Relaxed)
+    }
+    pub fn set_highpass(&self, on: bool) {
+        self.highpass.store(on, Ordering::Relaxed);
     }
 }
 
@@ -97,6 +109,7 @@ where
             // First channel only: averaging channels can cancel a transient.
             mono.extend(data.chunks(channels).map(|f| <f32 as FromSample<T>>::from_sample_(f[0])));
             detector.config.threshold = threshold.get();
+            detector.config.highpass_hz = threshold.highpass().then_some(HIGHPASS_HZ);
             let shots = detector.process(&mono, t0);
             let _ = tx.send(Event::AudioLevel(detector.last_peak));
             for t in shots {

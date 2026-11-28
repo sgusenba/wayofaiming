@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use nokhwa::pixel_format::LumaFormat;
 use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
 use nokhwa::Camera;
-use wayofaiming_core::detect::{aim_point_radii, find_mark, DetectorConfig, GrayImage};
+use wayofaiming_core::detect::{find_mark, DetectorConfig, GrayImage};
 use wayofaiming_core::target::TargetSpec;
 
 use crate::clock;
@@ -116,8 +116,7 @@ fn run(index: u32, format: Option<(u32, u32, u32)>, tx: &Sender<Event>, repaint:
 /// Returns `false` once the UI has gone away.
 fn send_frame(tx: &Sender<Event>, detector: &DetectorConfig, t: f64, w: usize, h: usize, data: Vec<u8>, last_preview: &mut f64) -> bool {
     let mark = find_mark(&GrayImage { width: w, height: h, data: &data }, detector);
-    let aim = mark.map(|m| aim_point_radii(&m, w, h));
-    if tx.send(Event::Frame { t, aim, mark }).is_err() {
+    if tx.send(Event::Frame { t, size: [w, h], mark }).is_err() {
         return false;
     }
     if t - *last_preview >= PREVIEW_INTERVAL {
