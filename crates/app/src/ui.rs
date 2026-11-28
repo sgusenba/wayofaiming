@@ -14,6 +14,7 @@ use wayofaiming_core::target::TargetSpec;
 use crate::audio::{self, SharedThreshold};
 use crate::camera::{self, CameraHandle, Source};
 use crate::clock;
+use crate::update::{self, UpdateState};
 use crate::Event;
 
 /// Shots used by "Centre group" calibration.
@@ -85,6 +86,7 @@ pub struct App {
     audio_level: f32,
     status: Vec<String>,
     fps: FpsCounter,
+    update: UpdateState,
 }
 
 fn unix_now() -> u64 {
@@ -138,9 +140,13 @@ impl App {
             audio_level: 0.0,
             status: Vec::new(),
             fps: FpsCounter::default(),
+            update: UpdateState::Idle,
         };
         app.restart_camera();
         app.restart_mic();
+        if app.settings.auto_update {
+            app.check_update(true);
+        }
         app
     }
 
@@ -165,6 +171,81 @@ impl App {
             Ok(s) => self.mic = Some(s),
             Err(e) => self.log(format!("Microphone error: {e:#}")),
         }
+    }
+
+    // ----- updates -------------------------------------------------------
+
+    fn check_update(&mut self, install: bool) {
+        let ctx = self.ctx.clone();
+        update::spawn(install, self.tx.clone(), move || ctx.request_repaint());
+    }
+
+    /// Saves everything, starts the updated exe and closes this window.
+    fn restart_for_update(&mut self) {
+        self.save_live();
+        self.save_settings();
+        match update::restart() {
+            Ok(()) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.log(format!("Restart failed: {e:#}")),
+        }
+    }
+
+    /// Banner at the top of the side panel while an update needs attention.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let highlight = Color32::from_rgb(90, 200, 120);
+        match self.update.clone() {
+            UpdateState::Available { version, url } => {
+                ui.colored_label(highlight, format!("Version {version} is available"));
+                ui.horizontal(|ui| {
+                    if update::can_self_update() && ui.button("Install update").clicked() {
+                        self.check_update(true);
+                    }
+                    ui.hyperlink_to("Release notes", url);
+                });
+            }
+            UpdateState::Downloading { version } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Downloading version {version}…"));
+                });
+            }
+            UpdateState::Installed { version } => {
+                ui.colored_label(highlight, format!("Version {version} installed"));
+                if ui.button("Restart now").clicked() {
+                    self.restart_for_update();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn updates_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(format!("Version {}", update::current_version()));
+        if ui
+            .checkbox(&mut self.settings.auto_update, "Install updates automatically")
+            .on_hover_text("Checks GitHub for a new release at startup and installs it; it runs after a restart.")
+            .changed()
+        {
+            self.save_settings();
+        }
+        ui.horizontal(|ui| {
+            let busy = matches!(self.update, UpdateState::Checking | UpdateState::Downloading { .. });
+            if ui.add_enabled(!busy, egui::Button::new("Check now")).clicked() {
+                self.check_update(self.settings.auto_update);
+            }
+            match &self.update {
+                UpdateState::Checking => {
+                    ui.spinner();
+                }
+                UpdateState::UpToDate => {
+                    ui.label("Up to date");
+                }
+                UpdateState::Failed(e) => {
+                    ui.colored_label(Color32::from_rgb(230, 90, 70), "Update failed").on_hover_text(e);
+                }
+                _ => {}
+            }
+        });
     }
 
     // ----- state ---------------------------------------------------------
@@ -258,6 +339,7 @@ impl App {
                     }
                 }
                 Event::Status(s) => self.log(s),
+                Event::Update(u) => self.update = u,
             }
         }
         self.update_calibration();
@@ -381,6 +463,7 @@ impl App {
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("wayofaiming");
+        self.update_banner(ui);
         if let Some(r) = &self.review {
             let label = format!("Reviewing session from {}", format_time(r.started_unix));
             ui.horizontal(|ui| {
@@ -396,6 +479,7 @@ impl App {
         egui::CollapsingHeader::new("Target & calibration").default_open(true).show(ui, |ui| self.target_section(ui));
         egui::CollapsingHeader::new("Shots").default_open(true).show(ui, |ui| self.shots_section(ui));
         egui::CollapsingHeader::new("Saved sessions").default_open(false).show(ui, |ui| self.saved_section(ui));
+        egui::CollapsingHeader::new("Updates").default_open(false).show(ui, |ui| self.updates_section(ui));
 
         ui.separator();
         for s in &self.status {

@@ -6,9 +6,11 @@
 //! - [`session`]: merge aim trace and shots into scored shots with metrics.
 //! - [`target`]: target geometry and decimal scoring.
 //! - [`storage`]: saving and loading sessions and settings as JSON.
+//! - [`version`]: release version numbers for the update check.
 
 pub mod detect;
 pub mod session;
 pub mod shot;
 pub mod storage;
 pub mod target;
+pub mod version;

@@ -6,6 +6,13 @@ live, detects the shot from the microphone and analyses your hold.
 
 ![Demo mode](docs/demo.png)
 
+## Platform
+
+**wayofaiming is a Windows-only program** (Windows 10/11, x64). Only the
+Windows exe is built, tested and released; no other operating system is
+supported. The code may still compile elsewhere for development (e.g.
+`--demo` on Linux), but that is not a supported build.
+
 ## How it works
 
 | Step | Where |
@@ -38,27 +45,49 @@ and red (follow-through).
 - Settings (camera, microphone, target, threshold, latency, calibration) are
   remembered between runs.
 
-Files are stored in:
-
-| OS | Folder |
-|---|---|
-| Windows | `%APPDATA%\wayofaiming` |
-| Linux | `~/.local/share/wayofaiming` |
-| macOS | `~/Library/Application Support/wayofaiming` |
+Files are stored in `%APPDATA%\wayofaiming`.
 
 `--data-dir <folder>` uses another folder (e.g. on a USB stick).
 *Export CSV* writes the shown session to your Documents folder.
 
-## Windows
+## Install
 
-Download `wayofaiming-windows-x64` from the latest run on the repository's
-**Actions** tab (or the zip on a **Release**), unzip and double-click
+Download `wayofaiming-windows-x64.zip` from the latest
+[release](https://github.com/sgusenba/wayofaiming/releases/latest), unzip it
+into a folder you can write to (e.g. `Documents` or `%LOCALAPPDATA%`, not
+`Program Files`, so updates can be installed) and double-click
 `wayofaiming.exe`. Pick camera and microphone in the window. No installer or
 extra runtime is needed. Windows "N" editions need the *Media Feature Pack*
 for camera access.
 
-Releases: pushing a tag like `v0.2.0` builds the exe and attaches it to a
-GitHub release automatically (`.github/workflows/build.yml`).
+## Updates
+
+At startup the program asks GitHub for the latest release. If it is newer
+than the running version it downloads `wayofaiming.exe`, checks it against
+the published SHA-256 checksum and replaces the program file; a banner
+offers *Restart now*, and the new version runs from the next start. The
+replaced file is kept as `wayofaiming.exe.old` until then and deleted
+automatically. Under *Updates* in the side panel you can see the current
+version, *Check now*, and switch off *Install updates automatically* (you
+then only get a notice with an *Install update* button). Nothing is sent to
+GitHub except the request for the release info.
+
+## Versions and releases
+
+Releases are fully automatic (`.github/workflows/build.yml`, all jobs on
+Windows):
+
+1. Every push and pull request runs the tests, clippy and a release build.
+2. When a pull request is merged into `main` and these succeed, the
+   *release* job takes the version from `Cargo.toml`, raises the patch
+   number (`0.1.4` → `0.1.5`) if that version was already released, builds
+   the exe with it, commits `Release vX.Y.Z [skip ci]` to `main`, tags
+   `vX.Y.Z` and publishes a GitHub release with the zip, the exe and its
+   checksum.
+3. For a minor or major step, set the new version (e.g. `0.2.0`) in the
+   workspace `Cargo.toml` in your pull request; it is released as is.
+
+Pull from `main` after a merge, since the workflow adds the version commit.
 
 ## Hardware notes
 
@@ -108,11 +137,7 @@ too close to an edge.
 
 ## Build and run
 
-Linux needs ALSA and X11 libraries:
-
-```bash
-sudo apt install libasound2-dev libxkbcommon-x11-0 pkg-config
-```
+On Windows with the Rust toolchain (MSVC):
 
 ```bash
 cargo run --release -- --demo
@@ -131,7 +156,7 @@ cargo run --release -- --camera 0 --target rifle --threshold 0.25
 
 Command-line options override the remembered settings for that run.
 
-Cross-compiling the Windows exe from Linux:
+Cross-compiling the Windows exe from Linux (development only):
 
 ```bash
 rustup target add x86_64-pc-windows-gnu

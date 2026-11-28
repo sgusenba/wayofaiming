@@ -6,6 +6,7 @@ members = ["crates/core", "crates/app"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/sgusenba/wayofaiming"
 
 [profile.dev]
 # Image processing is too slow unoptimized; keep debug builds usable.
