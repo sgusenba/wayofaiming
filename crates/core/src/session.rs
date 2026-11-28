@@ -213,6 +213,61 @@ impl Session {
     }
 }
 
+/// Calibration shots for the aim point in the camera image.
+///
+/// The shooter aims at the target centre with the sights and releases a few
+/// shots. For each one the position of the mark centre in the image at the
+/// moment of the shot is recorded; their mean is where the mark appears
+/// when the sights are on the centre, i.e. the aim point to use.
+///
+/// Positions are fractions of the image size (`0..1`, y down), so the
+/// result does not depend on the capture resolution.
+#[derive(Debug, Clone)]
+pub struct AimPointCalibration {
+    trace: Session,
+    pub wanted: usize,
+}
+
+impl AimPointCalibration {
+    pub fn new(config: SessionConfig, wanted: usize) -> Self {
+        Self { trace: Session::new(TargetSpec::default(), config), wanted: wanted.max(1) }
+    }
+
+    /// Mark centre in image fractions at a frame received at `t_received`.
+    pub fn push_frame(&mut self, t_received: f64, mark: Option<[f64; 2]>) {
+        self.trace.push_frame(t_received, mark);
+    }
+
+    pub fn push_shot(&mut self, t: f64) {
+        self.trace.push_shot(t);
+    }
+
+    /// Mark positions of the finished calibration shots (`None`: mark not
+    /// seen at the shot).
+    pub fn points(&self) -> impl Iterator<Item = Option<[f64; 2]>> + '_ {
+        self.trace.shots().iter().map(|s| s.raw_pos)
+    }
+
+    /// Shots with a usable position.
+    pub fn usable(&self) -> usize {
+        self.points().flatten().count()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.usable() >= self.wanted
+    }
+
+    /// Mean mark position of the usable shots, i.e. the new aim point.
+    pub fn result(&self) -> Option<[f64; 2]> {
+        let pts: Vec<[f64; 2]> = self.points().flatten().collect();
+        if pts.is_empty() {
+            return None;
+        }
+        let k = pts.len() as f64;
+        Some(pts.iter().fold([0.0, 0.0], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k]))
+    }
+}
+
 /// Linear interpolation of the aim point at time `t`.
 pub fn interpolate(trace: &[AimSample], t: f64, max_gap: f64) -> Option<[f64; 2]> {
     let after = trace.iter().position(|s| s.t >= t)?;
@@ -313,6 +368,39 @@ mod tests {
         }
         assert!(s.shots()[0].raw_pos.is_none());
         assert!(s.metrics(&s.shots()[0]).is_none());
+    }
+
+    #[test]
+    fn aim_point_calibration_averages_mark_positions() {
+        let mut c = AimPointCalibration::new(SessionConfig { video_latency: 0.0, ..Default::default() }, 2);
+        let mut t = 0.0;
+        // Mark seen in the lower third, wobbling a little between shots.
+        for (shot, y) in [0.66, 0.68].iter().enumerate() {
+            for _ in 0..100 {
+                t += 0.01;
+                c.push_frame(t, Some([0.52, *y]));
+            }
+            c.push_shot(t - 0.3);
+            for _ in 0..50 {
+                t += 0.01;
+                c.push_frame(t, Some([0.52, *y]));
+            }
+            assert_eq!(c.usable(), shot + 1);
+        }
+        assert!(c.is_complete());
+        let r = c.result().unwrap();
+        assert!((r[0] - 0.52).abs() < 1e-9 && (r[1] - 0.67).abs() < 1e-9, "{r:?}");
+    }
+
+    #[test]
+    fn aim_point_calibration_skips_shots_without_mark() {
+        let mut c = AimPointCalibration::new(SessionConfig { video_latency: 0.0, ..Default::default() }, 1);
+        for i in 0..200 {
+            c.push_frame(i as f64 * 0.01, None);
+        }
+        c.push_shot(1.0);
+        assert_eq!(c.points().count(), 1);
+        assert!(!c.is_complete() && c.result().is_none());
     }
 
     #[test]

@@ -151,6 +151,16 @@ pub struct Settings {
     pub video_latency: f64,
     /// Calibration offset (mm).
     pub offset: [f64; 2],
+    /// Where the mark centre appears in the camera image when the sights are
+    /// on the target centre, as fractions of the image size (y down).
+    pub aim_point: [f64; 2],
+    /// Number of shots taken by aim point calibration.
+    pub calibration_shots: usize,
+    /// High-pass filter the microphone (quiet / electronic triggers).
+    pub mic_highpass: bool,
+    /// Keyboard key (egui key name) that registers a shot, e.g. from a foot
+    /// switch or presenter remote. `None`: microphone only.
+    pub shot_key: Option<String>,
 }
 
 impl Default for Settings {
@@ -162,6 +172,10 @@ impl Default for Settings {
             shot_threshold: 0.25,
             video_latency: 0.05,
             offset: [0.0, 0.0],
+            aim_point: [0.5, 0.5],
+            calibration_shots: 3,
+            mic_highpass: false,
+            shot_key: None,
         }
     }
 }

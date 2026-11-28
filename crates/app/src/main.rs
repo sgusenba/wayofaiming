@@ -25,8 +25,9 @@ use wayofaiming_core::target::TargetSpec;
 
 /// Messages from the capture threads to the UI.
 pub enum Event {
-    /// Aim point in units of the black's radius (y up); the UI converts to mm.
-    Frame { t: f64, aim: Option<[f64; 2]>, mark: Option<MarkDetection> },
+    /// Detected mark in a frame of `size` pixels; the UI turns it into an
+    /// aim point using the calibrated aim point in the image.
+    Frame { t: f64, size: [usize; 2], mark: Option<MarkDetection> },
     Preview { width: usize, height: usize, gray: Vec<u8> },
     Shot { t: f64 },
     AudioLevel(f32),

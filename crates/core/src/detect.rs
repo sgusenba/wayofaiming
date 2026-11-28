@@ -182,9 +182,15 @@ pub fn find_mark(img: &GrayImage, cfg: &DetectorConfig) -> Option<MarkDetection>
 /// (y up), assuming the aim point is the image centre. Independent of the
 /// target type; multiply by [`TargetSpec::black_radius`] for millimetres.
 pub fn aim_point_radii(det: &MarkDetection, width: usize, height: usize) -> [f64; 2] {
-    let cx = width as f64 / 2.0;
-    let cy = height as f64 / 2.0;
-    [(cx - det.center[0]) / det.radius, (det.center[1] - cy) / det.radius]
+    aim_point_radii_at(det, [width as f64 / 2.0, height as f64 / 2.0])
+}
+
+/// Like [`aim_point_radii`], but the aim point is the pixel `aim` in the
+/// image instead of the image centre. A camera mounted on the barrel never
+/// looks exactly where the sights point; `aim` is where the mark centre
+/// appears in the image when the sights are on the target centre.
+pub fn aim_point_radii_at(det: &MarkDetection, aim: [f64; 2]) -> [f64; 2] {
+    [(aim[0] - det.center[0]) / det.radius, (det.center[1] - aim[1]) / det.radius]
 }
 
 /// Converts a detection into the aim point on the target (mm, y up).
@@ -239,6 +245,20 @@ pub(crate) mod tests {
         let mm_per_px = 15.25 / 60.0;
         assert!((aim[0] - 30.0 * mm_per_px).abs() < 0.3, "{aim:?}");
         assert!((aim[1] - 30.0 * mm_per_px).abs() < 0.3, "{aim:?}");
+    }
+
+    #[test]
+    fn custom_aim_point_in_lower_third() {
+        // Camera looks above the bore: with the sights on the centre, the
+        // mark appears in the lower third of the image.
+        let (w, h) = (320, 240);
+        let data = render_target(w, h, 160.0, 170.0, 50.0);
+        let det = find_mark(&GrayImage { width: w, height: h, data: &data }, &Default::default()).unwrap();
+        let aim = aim_point_radii_at(&det, [160.0, 170.0]);
+        assert!(aim[0].abs() < 0.01 && aim[1].abs() < 0.01, "{aim:?}");
+        // Relative to the image centre the same frame reads 1 radius high.
+        let centre = aim_point_radii(&det, w, h);
+        assert!((centre[1] - 1.0).abs() < 0.01, "{centre:?}");
     }
 
     #[test]
