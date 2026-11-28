@@ -161,6 +161,8 @@ pub struct Settings {
     /// Keyboard key (egui key name) that registers a shot, e.g. from a foot
     /// switch or presenter remote. `None`: microphone only.
     pub shot_key: Option<String>,
+    /// Check GitHub for a newer release at startup and install it.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -176,6 +178,7 @@ impl Default for Settings {
             calibration_shots: 3,
             mic_highpass: false,
             shot_key: None,
+            auto_update: true,
         }
     }
 }

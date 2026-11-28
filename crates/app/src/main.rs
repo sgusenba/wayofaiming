@@ -14,6 +14,7 @@ mod audio;
 mod camera;
 mod clock;
 mod ui;
+mod update;
 
 use std::path::PathBuf;
 
@@ -32,6 +33,7 @@ pub enum Event {
     Shot { t: f64 },
     AudioLevel(f32),
     Status(String),
+    Update(update::UpdateState),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -94,6 +96,7 @@ fn attach_console() {
 fn main() -> Result<()> {
     attach_console();
     clock::init();
+    update::cleanup_old_exe();
     let args = Args::parse();
     if args.list_cameras || args.list_mics {
         if args.list_cameras {
