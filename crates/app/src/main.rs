@@ -13,6 +13,7 @@
 mod audio;
 mod camera;
 mod clock;
+mod graphics;
 mod ui;
 mod update;
 
@@ -72,6 +73,10 @@ struct Args {
     /// Run with a synthetic camera and shots (no hardware needed).
     #[arg(long)]
     demo: bool,
+    /// Graphics backend: auto, directx, opengl or software (for old
+    /// graphics drivers). Remembered when given.
+    #[arg(long)]
+    graphics: Option<String>,
     /// Where sessions and settings are stored.
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -138,19 +143,70 @@ fn main() -> Result<()> {
     if let Some(ms) = args.video_latency {
         settings.video_latency = ms / 1000.0;
     }
-    let options = ui::AppOptions {
-        data_dir,
-        demo: args.demo,
-        camera_format: args.width.zip(args.height).zip(args.fps).map(|((w, h), f)| (w, h, f)),
-    };
+    if let Some(g) = args.graphics {
+        if g != "auto" && graphics::Graphics::from_name(&g).is_none() {
+            anyhow::bail!("--graphics must be auto, directx, opengl or software");
+        }
+        settings.renderer = g;
+    }
 
-    eframe::run_native(
-        "wayofaiming",
-        eframe::NativeOptions {
+    // Try the graphics backends in turn until one starts (old graphics
+    // drivers often fail with DirectX 12 / Vulkan).
+    let marker = graphics::StartMarker::new(&data_dir);
+    let crashed = marker.crashed();
+    let order = graphics::start_order(&settings.renderer, &crashed);
+    let mut failures: Vec<String> = crashed.iter().map(|c| format!("{}: closed the program at an earlier start", c.label())).collect();
+    for (attempt, g) in order.iter().copied().enumerate() {
+        let options = ui::AppOptions {
+            data_dir: data_dir.clone(),
+            demo: args.demo,
+            camera_format: args.width.zip(args.height).zip(args.fps).map(|((w, h), f)| (w, h, f)),
+            graphics: g,
+            graphics_fallback: (attempt > 0 || !crashed.is_empty()).then(|| failures.join("; ")),
+        };
+        let settings = settings.clone();
+        let mut native = eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1250.0, 820.0]).with_title("wayofaiming"),
             ..Default::default()
-        },
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc.egui_ctx.clone(), options, settings)))),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        g.apply(&mut native);
+        // Recorded as crashed until the window works (the app then deletes the file).
+        let mut starting = crashed.clone();
+        if !starting.contains(&g) {
+            starting.push(g);
+        }
+        marker.set(&starting);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eframe::run_native("wayofaiming", native, Box::new(move |cc| Ok(Box::new(ui::App::new(cc.egui_ctx.clone(), options, settings)))))
+        }));
+        match result {
+            Ok(Ok(())) => {
+                marker.clear();
+                return Ok(());
+            }
+            Ok(Err(e)) => {
+                marker.set(&crashed);
+                failures.push(format!("{}: {e}", g.label()));
+            }
+            // A panic after the window worked is a bug elsewhere, not graphics.
+            Err(panic) if graphics::is_working() => std::panic::resume_unwind(panic),
+            Err(_) => {
+                failures.push(format!("{}: crashed", g.label()));
+                // No second window is possible in this process after a panic:
+                // start again; the new process tries this backend last.
+                if order.iter().any(|o| !starting.contains(o)) && graphics::relaunch().is_ok() {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+    }
+    // Nothing worked: the next start tries everything again.
+    marker.clear();
+    let text = format!(
+        "wayofaiming could not start any graphics backend.\n\n{}\n\nPlease report this message.",
+        failures.join("\n")
+    );
+    graphics::show_error(&text);
+    anyhow::bail!(text)
 }

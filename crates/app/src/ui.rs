@@ -3,10 +3,11 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use wayofaiming_core::detect::{aim_point_radii_at, MarkDetection};
+use wayofaiming_core::series::{self, GroupStats};
 use wayofaiming_core::session::{AimPointCalibration, AimSample, Session, SessionConfig, Shot};
 use wayofaiming_core::storage::{self, SessionRecord, SessionSummary, Settings};
 use wayofaiming_core::target::TargetSpec;
@@ -14,6 +15,7 @@ use wayofaiming_core::target::TargetSpec;
 use crate::audio::{self, SharedThreshold};
 use crate::camera::{self, CameraHandle, Source};
 use crate::clock;
+use crate::graphics::{self, Graphics};
 use crate::update::{self, UpdateState};
 use crate::Event;
 
@@ -21,13 +23,27 @@ use crate::Event;
 const CALIBRATION_SHOTS: usize = 5;
 /// Seconds of live trace drawn while aiming.
 const LIVE_TRACE: f64 = 1.0;
-const REPLAY_SPEEDS: [f64; 3] = [0.25, 0.5, 1.0];
+/// Frames drawn before the graphics backend counts as working.
+const GRAPHICS_OK_FRAMES: u32 = 5;
+/// Shot colours per series in the overview.
+const SERIES_COLOURS: [Color32; 6] = [
+    Color32::from_rgb(70, 110, 230),
+    Color32::from_rgb(40, 160, 90),
+    Color32::from_rgb(220, 140, 30),
+    Color32::from_rgb(160, 70, 200),
+    Color32::from_rgb(30, 170, 190),
+    Color32::from_rgb(200, 80, 120),
+];
 
 /// Startup options that are not user settings.
 pub struct AppOptions {
     pub data_dir: PathBuf,
     pub demo: bool,
     pub camera_format: Option<(u32, u32, u32)>,
+    /// Graphics backend this window runs on.
+    pub graphics: Graphics,
+    /// Set when the preferred backend failed: why.
+    pub graphics_fallback: Option<String>,
 }
 
 /// A saved session opened for review.
@@ -68,7 +84,10 @@ pub struct App {
     saved: Vec<SessionSummary>,
     selected: Option<usize>,
     replay: Option<Replay>,
-    replay_speed: f64,
+    /// Automatic replay of shot index `.0` due at clock time `.1`.
+    auto_replay_due: Option<(usize, f64)>,
+    /// Show all shots and the session statistics instead of the current series.
+    overview: bool,
 
     zoom: f32,
     show_preview: bool,
@@ -87,6 +106,10 @@ pub struct App {
     status: Vec<String>,
     fps: FpsCounter,
     update: UpdateState,
+    graphics: Graphics,
+    /// Cleared once the graphics backend has drawn a few frames.
+    graphics_marker: Option<graphics::StartMarker>,
+    frames_drawn: u32,
 }
 
 fn unix_now() -> u64 {
@@ -127,7 +150,8 @@ impl App {
             review: None,
             selected: None,
             replay: None,
-            replay_speed: 0.5,
+            auto_replay_due: None,
+            overview: false,
             zoom: 2.0,
             show_preview: true,
             preview: None,
@@ -141,7 +165,16 @@ impl App {
             status: Vec::new(),
             fps: FpsCounter::default(),
             update: UpdateState::Idle,
+            graphics: options.graphics,
+            graphics_marker: Some(graphics::StartMarker::new(&options.data_dir)),
+            frames_drawn: 0,
         };
+        if let Some(why) = options.graphics_fallback {
+            // Remember the backend that works, so the next start uses it directly.
+            app.settings.renderer = options.graphics.name().to_string();
+            app.save_settings();
+            app.log(format!("Graphics: using {} ({why})", options.graphics.label()));
+        }
         app.restart_camera();
         app.restart_mic();
         if app.settings.auto_update {
@@ -346,8 +379,13 @@ impl App {
         if self.live.shots().len() > shots_before {
             self.save_live();
             if self.review.is_none() {
-                self.selected = Some(self.live.shots().len() - 1);
+                let i = self.live.shots().len() - 1;
+                self.selected = Some(i);
                 self.replay = None;
+                self.overview = false;
+                if self.settings.auto_replay {
+                    self.auto_replay_due = Some((i, self.live.shots()[i].t + self.settings.auto_replay_delay));
+                }
             }
         }
     }
@@ -395,8 +433,26 @@ impl App {
     }
 
     fn start_replay(&mut self) {
+        self.auto_replay_due = None;
         if let Some(from) = self.selected_shot().and_then(|s| s.trace.first()).map(|s| s.t) {
-            self.replay = Some(Replay { started_at: clock::now(), from, speed: self.replay_speed });
+            self.replay = Some(Replay { started_at: clock::now(), from, speed: self.settings.replay_speed });
+        }
+    }
+
+    /// Starts the automatic replay of the last shot when it is due. It is
+    /// dropped if another shot is selected, a session is opened or the
+    /// function is switched off in the meantime.
+    fn poll_auto_replay(&mut self) {
+        let Some((i, due)) = self.auto_replay_due else { return };
+        if !self.settings.auto_replay || self.review.is_some() || self.selected != Some(i) {
+            self.auto_replay_due = None;
+            return;
+        }
+        let now = clock::now();
+        if now >= due {
+            self.start_replay();
+        } else {
+            self.ctx.request_repaint_after(Duration::from_secs_f64(due - now));
         }
     }
 
@@ -451,8 +507,9 @@ impl App {
             self.replay = None;
         }
         if space {
-            if self.replay.is_some() {
+            if self.replay.is_some() || self.auto_replay_due.is_some() {
                 self.replay = None;
+                self.auto_replay_due = None;
             } else {
                 self.start_replay();
             }
@@ -480,6 +537,7 @@ impl App {
         egui::CollapsingHeader::new("Shots").default_open(true).show(ui, |ui| self.shots_section(ui));
         egui::CollapsingHeader::new("Saved sessions").default_open(false).show(ui, |ui| self.saved_section(ui));
         egui::CollapsingHeader::new("Updates").default_open(false).show(ui, |ui| self.updates_section(ui));
+        egui::CollapsingHeader::new("Graphics").default_open(false).show(ui, |ui| self.graphics_section(ui));
 
         ui.separator();
         for s in &self.status {
@@ -727,14 +785,10 @@ impl App {
                     self.start_replay();
                 }
             }
-            egui::ComboBox::from_id_salt("speed")
-                .selected_text(format!("{}×", self.replay_speed))
-                .width(60.0)
-                .show_ui(ui, |ui| {
-                    for s in REPLAY_SPEEDS {
-                        ui.selectable_value(&mut self.replay_speed, s, format!("{s}×"));
-                    }
-                });
+            let overview = if self.overview { "Close overview" } else { "Overview" };
+            if ui.button(overview).on_hover_text("All shots of the session on the target, with series totals and group statistics").clicked() {
+                self.overview = !self.overview;
+            }
             if ui.button("Export CSV").clicked() {
                 self.export_csv();
             }
@@ -742,6 +796,34 @@ impl App {
                 self.new_session();
             }
         });
+        let mut changed = false;
+        changed |= ui
+            .add(egui::Slider::new(&mut self.settings.replay_speed, 0.1..=2.0).logarithmic(true).max_decimals(2).suffix("×").text("replay speed"))
+            .on_hover_text("1× = real time; 0.5× = half speed")
+            .changed();
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut self.settings.auto_replay, "Auto replay")
+                .on_hover_text("Replays every shot automatically, so you can analyse it right after the shot. Space stops it.")
+                .changed();
+            ui.add_enabled_ui(self.settings.auto_replay, |ui| {
+                ui.label("start");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.settings.auto_replay_delay).range(0.0..=30.0).speed(0.1).max_decimals(1).suffix(" s"))
+                    .changed();
+                ui.label("after the shot");
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Clear the target after");
+            changed |= ui
+                .add(egui::DragValue::new(&mut self.settings.series_size).range(0..=60).suffix(" shots"))
+                .on_hover_text("Shows only the current series on the target (it is cleared when the next series starts). 0: show all shots. Nothing is deleted; Overview shows everything.")
+                .changed();
+        });
+        if changed {
+            self.save_settings();
+        }
         ui.small("← → select shot, Space replay");
         self.shot_table(ui);
     }
@@ -754,8 +836,10 @@ impl App {
             return;
         }
         let rows: Vec<(usize, usize, Option<_>)> = shots.iter().enumerate().map(|(i, s)| (i, s.number, session.metrics(s))).collect();
-        let total: f64 = rows.iter().filter_map(|r| r.2).map(|m| m.score).sum();
-        ui.label(format!("{} shots, total {:.1}", rows.len(), total));
+        let size = self.settings.series_size;
+        let all = series::group_stats(session, 0..shots.len());
+        let per_series = if size > 0 { series::series_stats(session, size) } else { Vec::new() };
+        ui.label(format!("{} shots, total {:.1} ({} rings)", rows.len(), all.total, all.ring_total));
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt("shot_table").max_height(240.0).show(ui, |ui| {
             egui::Grid::new("shots").striped(true).show(ui, |ui| {
@@ -764,6 +848,17 @@ impl App {
                 }
                 ui.end_row();
                 for (i, number, m) in rows.iter().rev() {
+                    // Series heading above the newest shot of each series.
+                    if size > 0 && (i + 1 == rows.len() || (i + 1) % size == 0) {
+                        let k = series::series_of(*i, size);
+                        let g = &per_series[k];
+                        ui.strong(format!("Series {}", k + 1));
+                        ui.strong(format!("{:.1}", g.total));
+                        ui.label(format!("{} rings", g.ring_total));
+                        ui.label(if g.shots == 1 { "1 shot".to_string() } else { format!("{} shots", g.shots) });
+                        ui.label("");
+                        ui.end_row();
+                    }
                     if ui.selectable_label(self.selected == Some(*i), number.to_string()).clicked() {
                         clicked = Some(*i);
                     }
@@ -820,6 +915,94 @@ impl App {
             self.open_saved(&s);
         }
         ui.small(format!("Stored in {}", self.sessions_dir.display()));
+    }
+
+    fn graphics_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(format!("In use: {}", self.graphics.label()));
+        let current = Graphics::from_name(&self.settings.renderer);
+        let text = current.map_or("Automatic", Graphics::label);
+        let mut choice = current;
+        egui::ComboBox::from_id_salt("graphics").selected_text(text).width(220.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut choice, None, "Automatic");
+            for g in Graphics::ALL {
+                ui.selectable_value(&mut choice, Some(g), g.label());
+            }
+        });
+        if choice != current {
+            self.settings.renderer = choice.map_or("auto", Graphics::name).to_string();
+            self.save_settings();
+        }
+        ui.small(
+            "Takes effect at the next start. Use OpenGL or Software if the window stays black, flickers or the program does \
+             not start on an older laptop whose graphics driver cannot be updated. If a mode fails, the next one is used automatically.",
+        );
+    }
+
+    /// Session statistics next to the target in overview mode.
+    fn overview_panel(&self, ui: &mut egui::Ui) {
+        let session = self.view();
+        let n = session.shots().len();
+        let started = self.review.as_ref().map_or(self.live_started, |r| r.started_unix);
+        ui.heading("Overview");
+        ui.label(format!("{} · {}", format_time(started), session.spec.name));
+        ui.separator();
+        if n == 0 {
+            ui.label("No shots yet.");
+            return;
+        }
+        let all = series::group_stats(session, 0..n);
+        egui::Grid::new("overview_totals").num_columns(2).show(ui, |ui| {
+            let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                ui.label(k);
+                ui.strong(v);
+                ui.end_row();
+            };
+            row(ui, "Shots", format!("{} ({} scored)", all.shots, all.scored));
+            row(ui, "Total", format!("{:.1}", all.total));
+            row(ui, "Rings", all.ring_total.to_string());
+            if let Some(a) = all.average() {
+                row(ui, "Average", format!("{a:.2}"));
+            }
+            if let Some((num, sc)) = all.best {
+                row(ui, "Best shot", format!("#{num}  {sc:.1}"));
+            }
+            if let Some((num, sc)) = all.worst {
+                row(ui, "Worst shot", format!("#{num}  {sc:.1}"));
+            }
+            if let Some(c) = all.centre {
+                row(ui, "Group centre", series::describe_offset(c));
+            }
+            row(ui, "Group size", format!("{:.1} mm (centre to centre)", all.extreme_spread));
+            row(ui, "Mean radius", format!("{:.1} mm", all.mean_radius));
+        });
+
+        // Distribution of whole rings, 10 first.
+        let mut counts = [0usize; 11];
+        for m in session.shots().iter().filter_map(|s| session.metrics(s)) {
+            counts[(m.score.floor() as usize).min(10)] += 1;
+        }
+        ui.separator();
+        ui.strong("Rings");
+        ui.horizontal_wrapped(|ui| {
+            for ring in (0..=10).rev().filter(|r| counts[*r] > 0) {
+                ui.label(format!("{ring}: {}×", counts[ring]));
+            }
+        });
+
+        let size = self.settings.series_size;
+        if size > 0 {
+            ui.separator();
+            ui.strong(format!("Series of {size}"));
+            egui::Grid::new("overview_series").striped(true).show(ui, |ui| {
+                for h in ["", "rings", "total", "avg", "group"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for (k, g) in series::series_stats(session, size).iter().enumerate() {
+                    series_row(ui, k, g, size);
+                }
+            });
+        }
     }
 
     fn export_csv(&mut self) {
@@ -901,16 +1084,31 @@ impl App {
             }
         }
 
+        // Shots on the target: the series of the selected (or last) shot, or
+        // all of them in the overview. Nothing is deleted, only hidden.
+        let n = session.shots().len();
+        let size = self.settings.series_size;
+        let visible = if self.overview || n == 0 {
+            0..n
+        } else {
+            series::series_range(series::series_of(self.selected.unwrap_or(n - 1).min(n - 1), size), size, n)
+        };
+
         // Shot holes. While replaying, the replayed shot appears at its moment.
         for (i, shot) in session.shots().iter().enumerate() {
             let selected = self.selected == Some(i);
-            if selected && replay_t.is_some_and(|t| t < shot.t) {
+            if !visible.contains(&i) || (selected && replay_t.is_some_and(|t| t < shot.t)) {
                 continue;
             }
             let Some(m) = session.metrics(shot) else { continue };
             let p = to_screen(m.pos);
             let r = (spec.calibre as f32 / 2.0) * px_per_mm;
-            let fill = if selected { Color32::from_rgba_unmultiplied(220, 40, 40, 200) } else { Color32::from_rgba_unmultiplied(80, 120, 220, 150) };
+            let base = if self.overview && size > 0 {
+                SERIES_COLOURS[series::series_of(i, size) % SERIES_COLOURS.len()]
+            } else {
+                Color32::from_rgb(80, 120, 220)
+            };
+            let fill = if selected { Color32::from_rgba_unmultiplied(220, 40, 40, 200) } else { base.gamma_multiply(0.7) };
             painter.circle_filled(p, r, fill);
             painter.circle_stroke(p, r, Stroke::new(1.0, Color32::WHITE));
             painter.text(p, egui::Align2::CENTER_CENTER, shot.number.to_string(), egui::FontId::proportional(r.clamp(8.0, 16.0)), Color32::WHITE);
@@ -947,13 +1145,45 @@ impl App {
             };
             if let Some(t) = replay_t {
                 text.push_str(&format!("\nreplay {:+.2} s", t - shot.t));
+            } else if let Some((_, due)) = self.auto_replay_due {
+                text.push_str(&format!("\nauto replay in {:.1} s", (due - clock::now()).max(0.0)));
             }
             let galley = painter.layout_no_wrap(text, egui::FontId::monospace(14.0), Color32::WHITE);
             let pos = rect.left_top() + Vec2::new(8.0, 8.0);
             painter.rect_filled(Rect::from_min_size(pos, galley.size()).expand(6.0), 4.0, Color32::from_black_alpha(200));
             painter.galley(pos, galley, Color32::WHITE);
         }
+
+        // Which shots are shown, bottom left.
+        if n > 0 {
+            let g = series::group_stats(session, visible.clone());
+            let what = if self.overview {
+                "All shots".to_string()
+            } else if size > 0 {
+                format!("Series {}", series::series_of(visible.start, size) + 1)
+            } else {
+                "All shots".to_string()
+            };
+            let text = format!("{what}: shots {}–{}   {:.1} ({} rings)", visible.start + 1, visible.end, g.total, g.ring_total);
+            let galley = painter.layout_no_wrap(text, egui::FontId::monospace(14.0), Color32::WHITE);
+            let pos = rect.left_bottom() + Vec2::new(8.0, -8.0 - galley.size().y);
+            painter.rect_filled(Rect::from_min_size(pos, galley.size()).expand(6.0), 4.0, Color32::from_black_alpha(200));
+            painter.galley(pos, galley, Color32::WHITE);
+        }
     }
+}
+
+fn series_row(ui: &mut egui::Ui, k: usize, g: &GroupStats, size: usize) {
+    let colour = SERIES_COLOURS[k % SERIES_COLOURS.len()];
+    ui.colored_label(colour, format!("● {}", k + 1));
+    ui.label(g.ring_total.to_string());
+    ui.strong(format!("{:.1}", g.total));
+    ui.label(g.average().map_or_else(String::new, |a| format!("{a:.2}")));
+    ui.label(format!("{:.1} mm", g.extreme_spread));
+    if g.shots < size {
+        ui.small(format!("({} of {size})", g.shots));
+    }
+    ui.end_row();
 }
 
 /// Meter position (0..1) of a level on a -60..0 dB scale.
@@ -1005,14 +1235,31 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drain_events();
         self.handle_keys(&ctx);
+        self.poll_auto_replay();
         let replay_t = self.replay_time();
         egui::Panel::left("side").default_size(380.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
         });
-        egui::CentralPanel::default().show(ui, |ui| self.target_view(ui, replay_t));
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.overview {
+                egui::Panel::right("overview").default_size(330.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.overview_panel(ui));
+                });
+            }
+            self.target_view(ui, replay_t);
+        });
+
+        // The graphics backend works once it has drawn a few frames.
+        self.frames_drawn += 1;
+        if self.frames_drawn >= GRAPHICS_OK_FRAMES {
+            if let Some(m) = self.graphics_marker.take() {
+                m.clear();
+                graphics::mark_working();
+            }
+        }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_live();
         self.save_settings();
     }
