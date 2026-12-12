@@ -163,6 +163,17 @@ pub struct Settings {
     pub shot_key: Option<String>,
     /// Check GitHub for a newer release at startup and install it.
     pub auto_update: bool,
+    /// Replay every shot automatically after it was fired.
+    pub auto_replay: bool,
+    /// Seconds after the shot at which the automatic replay starts.
+    pub auto_replay_delay: f64,
+    /// Replay speed (1.0 = real time).
+    pub replay_speed: f64,
+    /// Shots per series. The target shows only the current series; 0 shows
+    /// all shots.
+    pub series_size: usize,
+    /// Graphics: "auto", "directx", "opengl" or "software".
+    pub renderer: String,
 }
 
 impl Default for Settings {
@@ -179,6 +190,11 @@ impl Default for Settings {
             mic_highpass: false,
             shot_key: None,
             auto_update: true,
+            auto_replay: false,
+            auto_replay_delay: 4.0,
+            replay_speed: 0.5,
+            series_size: 5,
+            renderer: "auto".to_string(),
         }
     }
 }

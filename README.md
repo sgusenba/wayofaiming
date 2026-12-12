@@ -39,9 +39,21 @@ and red (follow-through).
 - **Saved sessions** lists past sessions (date, target, shots, total). *Open*
   shows one for review; the live camera keeps recording in the background
   until you press *Back to live*.
-- **Replay** plays back the aim movement of the selected shot at 1×, ½× or ¼×
-  speed; the hole appears at the moment of the shot.
-  Keys: `←` `→` previous/next shot, `Space` replay.
+- **Replay** plays back the aim movement of the selected shot; the hole
+  appears at the moment of the shot. *Replay speed* is adjustable from 0.1×
+  to 2× (1× = real time).
+  Keys: `←` `→` previous/next shot, `Space` replay (or stop it).
+- **Auto replay** (switch on under *Shots*) replays every shot by itself a
+  chosen time after the shot (e.g. 4 s), so you can analyse it straight
+  away. The target shows a countdown; `Space` or a new shot cancels it.
+- **Series**: *Clear the target after 5 shots* shows only the current series
+  on the target (as on an electronic scoring system); with the next shot the
+  target is empty again. Nothing is deleted. Selecting an older shot shows
+  its series. The shot list has a total per series. 0 shows all shots.
+- **Overview** shows all shots of the session on the target, coloured by
+  series, with total, ring total, average, best and worst shot, ring
+  distribution, group centre (e.g. "1.2 mm right, 0.4 mm low"), group size
+  and a table of all series.
 - Settings (camera, microphone, target, threshold, latency, calibration) are
   remembered between runs.
 
@@ -134,6 +146,23 @@ preview) is where the target centre appears when you are aimed correctly.
 
 The whole black must stay inside the image, so the aim point should not be
 too close to an edge.
+
+## Older laptops / graphics problems
+
+The program draws with DirectX 12 / Vulkan. Older graphics chips whose
+driver can no longer be updated (e.g. older Intel HD/UHD onboard graphics)
+may fail there, so it falls back automatically:
+
+1. DirectX 12 / Vulkan
+2. OpenGL (works with almost every older driver)
+3. Software (Windows' built-in WARP renderer, no graphics driver needed;
+   slower but sufficient)
+
+If a mode fails to start the next one is tried at once; if it closes the
+program, the next start skips it. The mode that works is remembered. Under
+*Graphics* in the side panel you can see the mode in use and choose one by
+hand (takes effect at the next start), or start with
+`wayofaiming.exe --graphics opengl` (or `software`).
 
 ## Build and run
 
