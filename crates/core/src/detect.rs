@@ -193,6 +193,74 @@ pub fn aim_point_radii_at(det: &MarkDetection, aim: [f64; 2]) -> [f64; 2] {
     [(aim[0] - det.center[0]) / det.radius, (det.center[1] - aim[1]) / det.radius]
 }
 
+/// Keeps other dark round spots (e.g. when swinging off the target to put
+/// the gun down) from being taken for the target.
+///
+/// The target's black is always about the same size in the image, since
+/// the distance doesn't change. The filter remembers that size (radius as a
+/// fraction of the image width) and rejects marks that differ by more than
+/// [`MarkFilter::TOLERANCE`]. If a mark of another size is seen steadily for
+/// [`MarkFilter::RELEARN_FRAMES`] frames, the camera set-up changed (other
+/// distance, zoom, target) and that size is adopted.
+#[derive(Debug, Clone, Default)]
+pub struct MarkFilter {
+    reference: Option<f64>,
+    /// A steady different size: (size, frames seen in a row).
+    candidate: Option<(f64, u32)>,
+}
+
+impl MarkFilter {
+    /// Largest accepted relative size difference.
+    pub const TOLERANCE: f64 = 0.25;
+    /// Frames of a steady other size before it is adopted (2-3 s).
+    pub const RELEARN_FRAMES: u32 = 90;
+
+    /// Starts with a known size (0 or less: unknown, learnt from the next mark).
+    pub fn new(size: f64) -> Self {
+        Self { reference: (size > 0.0).then_some(size), candidate: None }
+    }
+
+    /// The remembered size (radius / image width), 0 if unknown.
+    pub fn size(&self) -> f64 {
+        self.reference.unwrap_or(0.0)
+    }
+
+    fn similar(a: f64, b: f64) -> bool {
+        (a / b - 1.0).abs() <= Self::TOLERANCE
+    }
+
+    /// Whether a mark of `size` (radius / image width) is the target.
+    pub fn accept(&mut self, size: f64) -> bool {
+        let Some(r) = self.reference else {
+            self.reference = Some(size);
+            return true;
+        };
+        if Self::similar(size, r) {
+            // Follow slow changes (focus, lighting).
+            self.reference = Some(r * 0.98 + size * 0.02);
+            self.candidate = None;
+            return true;
+        }
+        let count = match self.candidate {
+            Some((c, n)) if Self::similar(size, c) => n + 1,
+            _ => 1,
+        };
+        if count >= Self::RELEARN_FRAMES {
+            self.reference = Some(size);
+            self.candidate = None;
+            return true;
+        }
+        self.candidate = Some((size, count));
+        false
+    }
+
+    /// Call for frames without any mark: a steady other size must be seen
+    /// without interruption to be adopted.
+    pub fn none_found(&mut self) {
+        self.candidate = None;
+    }
+}
+
 /// Converts a detection into the aim point on the target (mm, y up).
 pub fn aim_point_mm(det: &MarkDetection, width: usize, height: usize, spec: &TargetSpec) -> [f64; 2] {
     let r = aim_point_radii(det, width, height);
@@ -259,6 +327,32 @@ pub(crate) mod tests {
         // Relative to the image centre the same frame reads 1 radius high.
         let centre = aim_point_radii(&det, w, h);
         assert!((centre[1] - 1.0).abs() < 0.01, "{centre:?}");
+    }
+
+    #[test]
+    fn mark_filter_rejects_other_sizes_and_relearns() {
+        let mut f = MarkFilter::new(0.0);
+        assert!(f.accept(0.20)); // first mark sets the size
+        assert!(f.accept(0.22));
+        // A dark spot of another size while swinging away: rejected.
+        assert!(!f.accept(0.05));
+        assert!(!f.accept(0.40));
+        assert!(f.accept(0.20));
+        // Brief other spots never add up to a relearn.
+        for _ in 0..MarkFilter::RELEARN_FRAMES * 2 {
+            assert!(!f.accept(0.08));
+            f.none_found();
+        }
+        // A steadily different size (camera moved closer) is adopted.
+        let mut adopted = false;
+        for _ in 0..MarkFilter::RELEARN_FRAMES {
+            adopted = f.accept(0.30);
+        }
+        assert!(adopted);
+        assert!((f.size() - 0.30).abs() < 1e-9);
+        assert!(!f.accept(0.20));
+        let mut known = MarkFilter::new(0.2);
+        assert!(!known.accept(0.1));
     }
 
     #[test]

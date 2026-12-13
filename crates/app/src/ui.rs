@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
-use wayofaiming_core::detect::{aim_point_radii_at, MarkDetection};
+use wayofaiming_core::detect::{aim_point_radii_at, MarkDetection, MarkFilter};
 use wayofaiming_core::series::{self, GroupStats};
 use wayofaiming_core::sound::{self, Verdict, MIN_CLICKS};
 use wayofaiming_core::session::{AimPointCalibration, AimSample, Session, SessionConfig, Shot, MAX_TRACE_SECONDS};
@@ -86,6 +86,21 @@ struct CheckResult {
     tolerance: f64,
 }
 
+/// A calibration action waiting for confirmation (against misclicks).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    CalibrationShots,
+    ResetZero,
+    CentreGroup,
+}
+
+/// Calibration before the last change, for Undo.
+struct CalibUndo {
+    aim_point: [f64; 2],
+    offset: [f64; 2],
+    what: &'static str,
+}
+
 /// Profile name being typed, or a delete waiting for confirmation.
 enum ProfileEdit {
     New(String),
@@ -136,6 +151,11 @@ pub struct App {
     sounds: VecDeque<RecentSound>,
     check: Option<Check>,
     check_result: Option<CheckResult>,
+    mark_filter: MarkFilter,
+    /// The last frame had a dark spot that was not the target.
+    mark_rejected: bool,
+    confirm: Option<Confirm>,
+    calib_undo: Option<CalibUndo>,
 
     zoom: f32,
     show_preview: bool,
@@ -206,6 +226,10 @@ impl App {
             sounds: VecDeque::new(),
             check: None,
             check_result: None,
+            mark_filter: MarkFilter::default(),
+            mark_rejected: false,
+            confirm: None,
+            calib_undo: None,
             zoom: 2.0,
             show_preview: true,
             preview: None,
@@ -230,6 +254,7 @@ impl App {
             app.log(format!("Graphics: using {} ({why})", options.graphics.label()));
         }
         app.live_profile = app.settings.active_profile.clone();
+        app.mark_filter = MarkFilter::new(app.settings.mark_size);
         app.apply_sound();
         app.restart_camera();
         app.restart_mic();
@@ -409,6 +434,14 @@ impl App {
             match ev {
                 Event::Frame { t, size, mark } => {
                     let [w, h] = size.map(|v| v as f64);
+                    // Other dark spots (e.g. swinging off the target) are not the target.
+                    let found = mark.is_some();
+                    let mark = mark.filter(|m| self.mark_filter.accept(m.radius / w));
+                    if !found {
+                        self.mark_filter.none_found();
+                    }
+                    self.mark_rejected = found && mark.is_none();
+                    self.settings.mark_size = self.mark_filter.size();
                     let aim_px = [self.settings.aim_point[0] * w, self.settings.aim_point[1] * h];
                     let r = self.live.spec.black_radius;
                     let aim = mark.map(|m| aim_point_radii_at(&m, aim_px)).map(|a| [a[0] * r, a[1] * r]);
@@ -524,6 +557,7 @@ impl App {
         ui.horizontal(|ui| {
             if !ok {
                 if ui.button("Correct zero").on_hover_text("Moves the zero by the group centre, like Centre group").clicked() {
+                    self.remember_calibration("correct zero");
                     self.live.offset = [self.live.offset[0] - m[0], self.live.offset[1] - m[1]];
                     self.save_settings();
                     self.save_live();
@@ -719,6 +753,67 @@ impl App {
 
     // ----- aim point calibration ----------------------------------------
 
+    /// Shows the question for a pending action of `which`, and runs it on Yes.
+    fn confirm_row(&mut self, ui: &mut egui::Ui, which: &[Confirm]) {
+        let Some(c) = self.confirm.filter(|c| which.contains(c)) else { return };
+        let (question, yes) = match c {
+            Confirm::CalibrationShots => ("Start calibration shots? The next shots set the aim point anew.", "Start"),
+            Confirm::ResetZero => ("Reset the zero offset to 0?", "Reset"),
+            Confirm::CentreGroup => ("Move the zero so the last 5 shots are centred?", "Centre"),
+        };
+        let mut answer = None;
+        ui.colored_label(Color32::from_rgb(240, 200, 40), question);
+        ui.horizontal(|ui| {
+            if ui.button(yes).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+        match answer {
+            Some(true) => {
+                self.confirm = None;
+                match c {
+                    Confirm::CalibrationShots => self.start_calibration(),
+                    Confirm::ResetZero => {
+                        self.remember_calibration("reset");
+                        self.live.offset = [0.0, 0.0];
+                        self.save_settings();
+                        self.save_live();
+                    }
+                    Confirm::CentreGroup => {
+                        self.remember_calibration("centre group");
+                        if self.live.calibrate_to_group_centre(CALIBRATION_SHOTS) {
+                            self.save_settings();
+                            self.save_live();
+                        } else {
+                            self.calib_undo = None;
+                            self.log("Calibration needs shots with a position");
+                        }
+                    }
+                }
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
+    }
+
+    /// Keeps the current aim point and zero for Undo.
+    fn remember_calibration(&mut self, what: &'static str) {
+        self.calib_undo = Some(CalibUndo { aim_point: self.settings.aim_point, offset: self.live.offset, what });
+    }
+
+    fn undo_calibration(&mut self) {
+        if let Some(u) = self.calib_undo.take() {
+            self.settings.aim_point = u.aim_point;
+            self.live.offset = u.offset;
+            self.save_settings();
+            self.save_live();
+            self.log(format!("Undone: {}", u.what));
+        }
+    }
+
     fn start_calibration(&mut self) {
         let config = SessionConfig { video_latency: self.live.config.video_latency, ..Default::default() };
         self.calibration = Some(AimPointCalibration::new(config, self.settings.calibration_shots));
@@ -736,6 +831,7 @@ impl App {
         if c.is_complete() {
             let p = self.settings.aim_point;
             self.calibration = None;
+            self.calib_undo = Some(CalibUndo { aim_point: self.aim_before_calibration, offset: self.live.offset, what: "calibration shots" });
             // The aim point now does the zeroing; an old offset would double it.
             self.live.offset = [0.0, 0.0];
             self.save_settings();
@@ -817,8 +913,14 @@ impl App {
             }
         }
         let n = self.view().shots().len();
-        let (space, left, right) = ctx.input(|i| {
-            (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight))
+        // Consumed, so a focused button (e.g. one clicked earlier) is never
+        // pressed by these keys.
+        let (space, left, right) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Space),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+            )
         });
         if n > 0 && (left || right) {
             let cur = self.selected.unwrap_or(n - 1);
@@ -922,6 +1024,7 @@ impl App {
             self.fps.fps,
             match &self.last_mark {
                 Some(m) => format!("target found (r = {:.0} px)", m.radius),
+                None if self.mark_rejected => "other dark spot ignored (not the target's size)".into(),
                 None => "target NOT found".into(),
             }
         ));
@@ -1014,6 +1117,8 @@ impl App {
         self.live.config.video_latency = self.settings.video_latency;
         self.threshold.set(self.settings.shot_threshold);
         self.threshold.set_highpass(self.settings.mic_highpass);
+        self.mark_filter = MarkFilter::new(self.settings.mark_size);
+        self.calib_undo = None;
         self.teach = None;
         self.apply_sound();
         self.save_settings();
@@ -1175,22 +1280,24 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(live, |ui| {
                 if ui.button("Centre group").on_hover_text("Calibrate: move the mean of the last 5 shots to the centre").clicked() {
-                    if self.live.calibrate_to_group_centre(CALIBRATION_SHOTS) {
-                        self.save_settings();
-                        self.save_live();
-                    } else {
-                        self.log("Calibration needs shots with a position");
-                    }
+                    self.confirm = Some(Confirm::CentreGroup);
                 }
-                if ui.button("Reset calibration").clicked() {
-                    self.live.offset = [0.0, 0.0];
-                    self.save_settings();
-                    self.save_live();
+                if ui.button("Reset calibration").on_hover_text("Sets the zero offset to 0").clicked() {
+                    self.confirm = Some(Confirm::ResetZero);
                 }
             });
         });
+        self.confirm_row(ui, &[Confirm::CentreGroup, Confirm::ResetZero]);
         let o = self.view().offset;
         ui.label(format!("Calibration offset: {:+.1}, {:+.1} mm", o[0], o[1]));
+        if self.review.is_none() {
+            if let Some(u) = &self.calib_undo {
+                let what = u.what;
+                if ui.button(format!("↶ Undo {what}")).on_hover_text("Restores the aim point and zero from before this change").clicked() {
+                    self.undo_calibration();
+                }
+            }
+        }
 
         ui.separator();
         self.aim_point_section(ui);
@@ -1217,11 +1324,12 @@ impl App {
                         .on_hover_text("Aim at the centre with your sights and release; the program puts the aim point where it sees the target at each shot. These shots are not scored.")
                         .clicked()
                     {
-                        self.start_calibration();
+                        self.confirm = Some(Confirm::CalibrationShots);
                     }
                 });
                 ui.add(egui::DragValue::new(&mut self.settings.calibration_shots).range(1..=10).suffix(" shots"));
             });
+            self.confirm_row(ui, &[Confirm::CalibrationShots]);
             ui.add_enabled_ui(self.review.is_none(), |ui| {
                 if ui
                     .button("Check calibration")
@@ -1581,6 +1689,7 @@ impl App {
         painter.line_segment([c - Vec2::Y * 12.0, c + Vec2::Y * 12.0], green);
         if let Some(pos) = resp.clicked().then(|| resp.interact_pointer_pos()).flatten() {
             let f = (pos - rect.min) / rect.size();
+            self.remember_calibration("aim point click");
             self.settings.aim_point = [f64::from(f.x.clamp(0.0, 1.0)), f64::from(f.y.clamp(0.0, 1.0))];
             self.save_settings();
         }
