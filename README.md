@@ -165,6 +165,23 @@ mic), where a cable knock is much quieter than the click. If the two sound
 alike at the microphone, learning can only help so much; the shot key with
 a foot switch is the reliable alternative.
 
+## Protection against misclicks and false targets
+
+- *Calibration shots*, *Reset calibration* and *Centre group* ask before
+  they change anything.
+- **Undo** (under the calibration offset) restores the aim point and zero
+  from before the last calibration change: calibration shots, reset,
+  centre group, *Correct zero* or a click into the camera preview.
+- `Space` and the arrow keys only control the replay and shot selection;
+  they never press a button that still has the focus from an earlier click.
+- **Other dark spots**: the program remembers how big the target's black is
+  in the camera image (the distance doesn't change) and ignores dark round
+  spots of a clearly different size, e.g. in the background when you swing
+  off the target to put the gun down. The side panel then says "other dark
+  spot ignored". If the size really changes (other distance or zoom), the
+  new size is taken over after about 2-3 s of steady detection. The size is
+  stored in the profile.
+
 ## Checking the calibration
 
 *Check calibration* (under *Aim point in the camera image*): aim at the

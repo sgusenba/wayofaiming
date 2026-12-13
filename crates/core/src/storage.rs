@@ -197,6 +197,9 @@ pub struct Settings {
     pub trigger_filter: bool,
     /// Minimum similarity to the trigger sound (%) for a shot.
     pub trigger_min_match: f32,
+    /// Size of the target's black in the camera image (radius / image
+    /// width), 0 = not known yet. Used to ignore other dark spots.
+    pub mark_size: f64,
 }
 
 /// A named calibration: everything that belongs to one gun with its
@@ -214,6 +217,7 @@ pub struct Profile {
     pub trigger_sound: SoundModel,
     pub trigger_filter: bool,
     pub trigger_min_match: f32,
+    pub mark_size: f64,
     /// When the aim point or zero last changed (Unix seconds), 0 = unknown.
     pub calibrated_unix: u64,
 }
@@ -278,6 +282,7 @@ impl Default for Settings {
             trigger_sound: SoundModel::default(),
             trigger_filter: false,
             trigger_min_match: 50.0,
+            mark_size: 0.0,
         }
     }
 }
@@ -296,6 +301,7 @@ impl Settings {
             trigger_sound: self.trigger_sound.clone(),
             trigger_filter: self.trigger_filter,
             trigger_min_match: self.trigger_min_match,
+            mark_size: self.mark_size,
             calibrated_unix,
         }
     }
@@ -320,6 +326,7 @@ impl Settings {
         self.trigger_sound = p.trigger_sound;
         self.trigger_filter = p.trigger_filter;
         self.trigger_min_match = p.trigger_min_match;
+        self.mark_size = p.mark_size;
         self.active_profile = Some(p.name);
         true
     }
