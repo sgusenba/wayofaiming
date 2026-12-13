@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::session::{Session, SessionConfig, Shot, MAX_TRACE_SECONDS};
+use crate::sound::SoundModel;
 use crate::target::TargetSpec;
 
 /// Bumped when the file layout changes incompatibly.
@@ -190,6 +191,12 @@ pub struct Settings {
     /// Name of the profile in use; it is kept up to date with every
     /// calibration change. `None`: no profile.
     pub active_profile: Option<String>,
+    /// Learned trigger sound and noises.
+    pub trigger_sound: SoundModel,
+    /// Count only sounds that match the learned trigger sound.
+    pub trigger_filter: bool,
+    /// Minimum similarity to the trigger sound (%) for a shot.
+    pub trigger_min_match: f32,
 }
 
 /// A named calibration: everything that belongs to one gun with its
@@ -204,6 +211,9 @@ pub struct Profile {
     pub video_latency: f64,
     pub shot_threshold: f32,
     pub mic_highpass: bool,
+    pub trigger_sound: SoundModel,
+    pub trigger_filter: bool,
+    pub trigger_min_match: f32,
     /// When the aim point or zero last changed (Unix seconds), 0 = unknown.
     pub calibrated_unix: u64,
 }
@@ -265,6 +275,9 @@ impl Default for Settings {
             live_trace: 1.0,
             profiles: Vec::new(),
             active_profile: None,
+            trigger_sound: SoundModel::default(),
+            trigger_filter: false,
+            trigger_min_match: 50.0,
         }
     }
 }
@@ -280,6 +293,9 @@ impl Settings {
             video_latency: self.video_latency,
             shot_threshold: self.shot_threshold,
             mic_highpass: self.mic_highpass,
+            trigger_sound: self.trigger_sound.clone(),
+            trigger_filter: self.trigger_filter,
+            trigger_min_match: self.trigger_min_match,
             calibrated_unix,
         }
     }
@@ -301,6 +317,9 @@ impl Settings {
         self.video_latency = p.video_latency;
         self.shot_threshold = p.shot_threshold;
         self.mic_highpass = p.mic_highpass;
+        self.trigger_sound = p.trigger_sound;
+        self.trigger_filter = p.trigger_filter;
+        self.trigger_min_match = p.trigger_min_match;
         self.active_profile = Some(p.name);
         true
     }

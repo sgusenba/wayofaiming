@@ -134,6 +134,52 @@ first:
    key arrives (within one screen frame), so it is a little less exact than
    the microphone. The program window must have focus.
 
+## Learned trigger sound (against false shots)
+
+The microphone alone cannot tell a trigger click from a cable knock: both
+are short, sharp sounds. Under *Camera & microphone* → *Trigger sound* the
+program can learn what your trigger sounds like:
+
+1. Set the *shot threshold* so the trigger click crosses the white line.
+2. **Learn trigger**: release the trigger 5 times, about a second apart.
+   From then on only sounds that match it count as shots (*Only count the
+   learned trigger sound*).
+3. **Learn noises** (recommended): make the noises that caused false shots
+   (knock the cable, put the gun down, …), then press *Done*. A sound that
+   is more like these than like the trigger is ignored.
+
+Each sound's fingerprint is its spectral shape (energy in 9 frequency bands,
+independent of loudness), how fast it decays and its level. *min. match*
+sets how similar a sound must be (higher: fewer false shots, but a real
+shot may be missed). The side panel shows the match of the last sound;
+ignored noises are listed in the status lines. The shot time is still the
+start of the click; the decision takes about 0.1 s. The learned sound is
+stored in the profile, so each gun can have its own.
+
+*Save last … sounds (WAV)* writes the most recent sounds (shots, ignored
+noises, taught examples) into a folder in Documents, to check them or send
+them in for improving the detection.
+
+Works best with the microphone close to the trigger (clip-on or contact
+mic), where a cable knock is much quieter than the click. If the two sound
+alike at the microphone, learning can only help so much; the shot key with
+a foot switch is the reliable alternative.
+
+## Checking the calibration
+
+*Check calibration* (under *Aim point in the camera image*): aim at the
+centre with your sights and release a few times (the number next to
+*Calibration shots*). These shots are scored with the current calibration
+but not added to the session, and nothing is changed. The result shows the
+group centre: within a quarter ring (0.6 mm air rifle, 2 mm air pistol) the
+calibration is OK; otherwise *Correct zero* moves the zero by the group
+centre, or *Recalibrate* starts calibration shots. Use it after mounting the
+camera again or when the shots seem to drift.
+
+The program cannot see on its own whether the camera has moved on the
+barrel: the target and the surroundings move in the image whenever you aim
+elsewhere, so a shifted camera and a shifted aim look the same.
+
 ## Aim point in the camera image (calibration shots)
 
 A camera on the barrel never looks exactly where the sights point, so with

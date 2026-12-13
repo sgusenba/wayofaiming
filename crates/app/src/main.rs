@@ -32,6 +32,8 @@ pub enum Event {
     Frame { t: f64, size: [usize; 2], mark: Option<MarkDetection> },
     Preview { width: usize, height: usize, gray: Vec<u8> },
     Shot { t: f64 },
+    /// A sound loud enough for the shot detector, cut out of the signal.
+    Sound(Box<audio::SoundReport>),
     AudioLevel(f32),
     Status(String),
     Update(update::UpdateState),

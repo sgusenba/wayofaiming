@@ -59,6 +59,11 @@ impl ShotDetector {
     /// Processes a block of mono samples whose first sample was captured at
     /// time `t0` (seconds). Returns the times of detected shots.
     pub fn process(&mut self, samples: &[f32], t0: f64) -> Vec<f64> {
+        self.process_indexed(samples, t0).into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// Like [`Self::process`], with each hit's sample index in the block.
+    pub fn process_indexed(&mut self, samples: &[f32], t0: f64) -> Vec<(usize, f64)> {
         let mut shots = Vec::new();
         let alpha = (1.0 / (self.config.noise_time_constant * self.sample_rate)) as f32;
         // First-order high-pass: y[n] = a * (y[n-1] + x[n] - x[n-1]).
@@ -90,13 +95,19 @@ impl ShotDetector {
             let noise_rms = self.noise_power.sqrt();
             if !warming_up && a > self.config.threshold && a > self.config.min_snr * noise_rms {
                 self.last_shot = Some(t);
-                shots.push(t);
+                shots.push((i, t));
             } else {
                 self.noise_power += alpha * (s * s - self.noise_power);
             }
         }
         self.last_peak = peak;
         shots
+    }
+
+    /// Ends the quiet period after a hit at time `t`, e.g. when that hit
+    /// turned out to be a noise, so the real shot right after it counts.
+    pub fn allow_next_after(&mut self, t: f64) {
+        self.last_shot = Some(t - self.config.refractory);
     }
 }
 
@@ -171,6 +182,22 @@ mod tests {
         let shots = filtered.process(&buf, 0.0);
         assert_eq!(shots.len(), 1, "{shots:?}");
         assert!((shots[0] - 2.0).abs() < 0.001, "{shots:?}");
+    }
+
+    #[test]
+    fn rejected_hit_can_end_quiet_period_early() {
+        let mut seed = 4;
+        let mut buf = noise(SR as usize * 3, 0.01, &mut seed);
+        add_bang(&mut buf, (SR * 1.5) as usize);
+        add_bang(&mut buf, (SR * 1.9) as usize);
+        let mut det = ShotDetector::new(Default::default(), SR);
+        let first = det.process_indexed(&buf[..(SR * 1.7) as usize], 0.0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, (SR * 1.5) as usize);
+        det.allow_next_after(1.7);
+        let second = det.process(&buf[(SR * 1.7) as usize..], 1.7);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!((second[0] - 1.9).abs() < 0.001);
     }
 
     #[test]
