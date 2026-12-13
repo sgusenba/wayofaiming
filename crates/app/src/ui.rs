@@ -48,6 +48,14 @@ pub struct AppOptions {
 struct Review {
     session: Session,
     started_unix: u64,
+    profile: Option<String>,
+}
+
+/// Profile name being typed, or a delete waiting for confirmation.
+enum ProfileEdit {
+    New(String),
+    Rename { old: String, name: String },
+    ConfirmDelete(String),
 }
 
 /// Animated playback of the selected shot's trace.
@@ -78,6 +86,8 @@ pub struct App {
 
     live: Session,
     live_started: u64,
+    /// Profile the live session was recorded with.
+    live_profile: Option<String>,
     review: Option<Review>,
     saved: Vec<SessionSummary>,
     selected: Option<usize>,
@@ -86,6 +96,7 @@ pub struct App {
     auto_replay_due: Option<(usize, f64)>,
     /// Show all shots and the session statistics instead of the current series.
     overview: bool,
+    profile_edit: Option<ProfileEdit>,
 
     zoom: f32,
     show_preview: bool,
@@ -145,11 +156,13 @@ impl App {
             mics: audio::available(),
             live,
             live_started: unix_now(),
+            live_profile: None,
             review: None,
             selected: None,
             replay: None,
             auto_replay_due: None,
             overview: false,
+            profile_edit: None,
             zoom: 2.0,
             show_preview: true,
             preview: None,
@@ -173,6 +186,7 @@ impl App {
             app.save_settings();
             app.log(format!("Graphics: using {} ({why})", options.graphics.label()));
         }
+        app.live_profile = app.settings.active_profile.clone();
         app.restart_camera();
         app.restart_mic();
         if app.settings.auto_update {
@@ -299,6 +313,7 @@ impl App {
         self.settings.video_latency = self.live.config.video_latency;
         self.settings.offset = self.live.offset;
         self.settings.target = self.live.spec.name.to_string();
+        self.settings.sync_active_profile(unix_now());
         if let Err(e) = storage::save_settings(&self.settings_path, &self.settings) {
             self.log(format!("Saving settings failed: {e}"));
         }
@@ -309,7 +324,8 @@ impl App {
         if self.live.shots().is_empty() {
             return;
         }
-        let record = SessionRecord::from_session(&self.live, self.live_started);
+        let mut record = SessionRecord::from_session(&self.live, self.live_started);
+        record.profile = self.live_profile.clone();
         match storage::save_session(&self.sessions_dir, &record) {
             Ok(_) => self.saved = storage::list_sessions(&self.sessions_dir),
             Err(e) => self.log(format!("Saving session failed: {e}")),
@@ -320,6 +336,7 @@ impl App {
         self.save_live();
         self.live.clear();
         self.live_started = unix_now();
+        self.live_profile = self.settings.active_profile.clone();
         self.review = None;
         self.selected = None;
         self.replay = None;
@@ -329,7 +346,7 @@ impl App {
         match storage::load_session(&summary.path).and_then(SessionRecord::into_session) {
             Ok(session) => {
                 self.selected = session.shots().len().checked_sub(1);
-                self.review = Some(Review { session, started_unix: summary.started_unix });
+                self.review = Some(Review { session, started_unix: summary.started_unix, profile: summary.profile.clone() });
                 self.replay = None;
             }
             Err(e) => self.log(format!("Opening {} failed: {e}", summary.path.display())),
@@ -668,7 +685,166 @@ impl App {
         }
     }
 
+    // ----- profiles ------------------------------------------------------
+
+    /// Loads profile `name` (or keeps the current calibration without a
+    /// profile for `None`). A different profile starts a new session, so
+    /// shots of two guns are never mixed.
+    fn switch_profile(&mut self, name: Option<String>) {
+        self.profile_edit = None;
+        let Some(name) = name else {
+            self.settings.active_profile = None;
+            self.save_settings();
+            return;
+        };
+        self.new_session();
+        if !self.settings.load_profile(&name) {
+            return;
+        }
+        self.live_profile = Some(name.clone());
+        self.live.spec = TargetSpec::by_name(&self.settings.target).unwrap_or_default();
+        self.live.offset = self.settings.offset;
+        self.live.config.video_latency = self.settings.video_latency;
+        self.threshold.set(self.settings.shot_threshold);
+        self.threshold.set_highpass(self.settings.mic_highpass);
+        self.save_settings();
+        self.log(format!("Profile \"{name}\" loaded"));
+    }
+
+    fn profile_section(&mut self, ui: &mut egui::Ui) {
+        let can_switch = self.review.is_none() && self.calibration.is_none();
+        let current = self.settings.active_profile.clone();
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            ui.label("Profile");
+            ui.add_enabled_ui(can_switch, |ui| {
+                egui::ComboBox::from_id_salt("profile")
+                    .selected_text(current.clone().unwrap_or_else(|| "none".into()))
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(current.is_none(), "none").clicked() {
+                            pick = Some(None);
+                        }
+                        for p in &self.settings.profiles {
+                            if ui.selectable_label(current.as_deref() == Some(p.name.as_str()), &p.name).clicked() {
+                                pick = Some(Some(p.name.clone()));
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("One calibration per gun or position: target, aim point, zero, video latency and shot detection. Switching starts a new session.");
+            });
+        });
+        if let Some(p) = pick.filter(|p| *p != current) {
+            self.switch_profile(p);
+        }
+        match self.settings.active() {
+            Some(p) => {
+                let when = if p.calibrated_unix == 0 { "unknown".to_string() } else { format_time(p.calibrated_unix) };
+                ui.small(format!("{} · calibrated {when} · changes are saved in the profile", p.target));
+            }
+            None => {
+                ui.small("No profile. Save the calibration as a profile to keep one per gun.");
+            }
+        }
+
+        let mut action = None;
+        let renaming = match &self.profile_edit {
+            Some(ProfileEdit::Rename { old, .. }) => Some(old.clone()),
+            _ => None,
+        };
+        match &mut self.profile_edit {
+            Some(ProfileEdit::New(name) | ProfileEdit::Rename { name, .. }) => {
+                ui.horizontal(|ui| {
+                    let edit = ui.add(egui::TextEdit::singleline(name).id(profile_name_id()).hint_text("e.g. LG club").desired_width(160.0));
+                    let ok = !name.trim().is_empty();
+                    let enter = (edit.has_focus() || edit.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add_enabled(ok, egui::Button::new("OK")).clicked() || (ok && enter) {
+                        action = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        action = Some(false);
+                    }
+                });
+                let trimmed = name.trim();
+                if renaming.as_deref() != Some(trimmed) && self.settings.profile(trimmed).is_some() {
+                    ui.colored_label(Color32::from_rgb(240, 200, 40), "A profile with this name exists and will be replaced.");
+                }
+            }
+            Some(ProfileEdit::ConfirmDelete(name)) => {
+                let name = name.clone();
+                ui.horizontal(|ui| {
+                    ui.label(format!("Delete profile \"{name}\"?"));
+                    if ui.button("Delete").clicked() {
+                        action = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(false);
+                    }
+                });
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(can_switch, |ui| {
+                        if ui.button("Save as new profile").on_hover_text("Saves the current calibration under a new name").clicked() {
+                            self.profile_edit = Some(ProfileEdit::New(String::new()));
+                            ui.memory_mut(|m| m.request_focus(profile_name_id()));
+                        }
+                    });
+                    if let Some(name) = current.clone() {
+                        if ui.button("Rename").clicked() {
+                            self.profile_edit = Some(ProfileEdit::Rename { old: name.clone(), name: name.clone() });
+                            ui.memory_mut(|m| m.request_focus(profile_name_id()));
+                        }
+                        if ui.button("Delete").on_hover_text("Removes the saved profile; the current calibration stays").clicked() {
+                            self.profile_edit = Some(ProfileEdit::ConfirmDelete(name));
+                        }
+                    }
+                });
+            }
+        }
+        match (action, self.profile_edit.take()) {
+            (Some(true), Some(ProfileEdit::New(name))) => {
+                let name = name.trim().to_string();
+                // Save the live values first so the profile gets them.
+                self.save_settings();
+                // Shots taken under another profile stay in their own session.
+                if self.live_profile.is_some() && self.live_profile.as_deref() != Some(name.as_str()) && !self.live.shots().is_empty() {
+                    self.new_session();
+                }
+                self.settings.save_profile(&name, unix_now());
+                self.live_profile = Some(name.clone());
+                self.save_settings();
+                self.save_live();
+                self.log(format!("Profile \"{name}\" saved"));
+            }
+            (Some(true), Some(ProfileEdit::Rename { old, name })) => {
+                let name = name.trim().to_string();
+                if name != old {
+                    self.settings.delete_profile(&name);
+                    self.settings.rename_profile(&old, &name);
+                    if self.live_profile.as_deref() == Some(old.as_str()) {
+                        self.live_profile = Some(name.clone());
+                    }
+                    self.settings.active_profile = Some(name);
+                    self.save_settings();
+                    self.save_live();
+                }
+            }
+            (Some(true), Some(ProfileEdit::ConfirmDelete(name))) => {
+                self.settings.delete_profile(&name);
+                self.save_settings();
+                self.save_live();
+            }
+            (Some(false), _) => {}
+            (None, edit) => self.profile_edit = edit,
+            (Some(true), None) => {}
+        }
+    }
+
     fn target_section(&mut self, ui: &mut egui::Ui) {
+        self.profile_section(ui);
+        ui.separator();
         let mut spec = self.live.spec.clone();
         ui.add_enabled_ui(self.review.is_none(), |ui| {
             egui::ComboBox::from_id_salt("target").selected_text(spec.name).show_ui(ui, |ui| {
@@ -931,6 +1107,7 @@ impl App {
                     let is_live = s.started_unix == self.live_started;
                     ui.label(format_time(s.started_unix));
                     ui.label(&s.target);
+                    ui.label(s.profile.as_deref().unwrap_or(""));
                     ui.label(format!("{} shots", s.shots));
                     ui.label(format!("{:.1}", s.total));
                     if is_live {
@@ -974,8 +1151,10 @@ impl App {
         let session = self.view();
         let n = session.shots().len();
         let started = self.review.as_ref().map_or(self.live_started, |r| r.started_unix);
+        let profile = self.review.as_ref().map_or(self.live_profile.as_deref(), |r| r.profile.as_deref());
         ui.heading("Overview");
-        ui.label(format!("{} · {}", format_time(started), session.spec.name));
+        let profile = profile.map_or_else(String::new, |p| format!(" · {p}"));
+        ui.label(format!("{} · {}{profile}", format_time(started), session.spec.name));
         ui.separator();
         if n == 0 {
             ui.label("No shots yet.");
@@ -1219,6 +1398,11 @@ fn series_row(ui: &mut egui::Ui, k: usize, g: &GroupStats, size: usize) {
         ui.small(format!("({} of {size})", g.shots));
     }
     ui.end_row();
+}
+
+/// Id of the profile name field, so it can get the keyboard focus when it opens.
+fn profile_name_id() -> egui::Id {
+    egui::Id::unique("profile_name")
 }
 
 /// Meter position (0..1) of a level on a -60..0 dB scale.

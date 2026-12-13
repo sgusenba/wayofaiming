@@ -63,6 +63,9 @@ pub struct SessionRecord {
     /// Video latency used when recording (s).
     pub video_latency: f64,
     pub shots: Vec<Shot>,
+    /// Name of the calibration profile used, if any.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 impl SessionRecord {
@@ -74,6 +77,7 @@ impl SessionRecord {
             offset: session.offset,
             video_latency: session.config.video_latency,
             shots: session.shots().to_vec(),
+            profile: None,
         }
     }
 
@@ -97,6 +101,7 @@ pub struct SessionSummary {
     pub shots: usize,
     /// Sum of decimal scores of shots with a position.
     pub total: f64,
+    pub profile: Option<String>,
 }
 
 /// Writes the session into `dir` (created if needed) and returns the file path.
@@ -128,10 +133,10 @@ pub fn list_sessions(dir: &Path) -> Vec<SessionSummary> {
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|path| {
             let record = load_session(&path).ok()?;
-            let (started_unix, target) = (record.started_unix, record.target.clone());
+            let (started_unix, target, profile) = (record.started_unix, record.target.clone(), record.profile.clone());
             let session = record.into_session().ok()?;
             let total = session.shots().iter().filter_map(|s| session.metrics(s)).map(|m| m.score).sum();
-            Some(SessionSummary { path, started_unix, target, shots: session.shots().len(), total })
+            Some(SessionSummary { path, started_unix, target, shots: session.shots().len(), total, profile })
         })
         .collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.started_unix));
@@ -180,6 +185,33 @@ pub struct Settings {
     pub trace_after: f64,
     /// Seconds of live trace drawn while aiming.
     pub live_trace: f64,
+    /// Saved calibrations, e.g. one per gun or shooting position.
+    pub profiles: Vec<Profile>,
+    /// Name of the profile in use; it is kept up to date with every
+    /// calibration change. `None`: no profile.
+    pub active_profile: Option<String>,
+}
+
+/// A named calibration: everything that belongs to one gun with its
+/// camera mount (target, aim point, zero, latency, trigger sound).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub target: String,
+    pub aim_point: [f64; 2],
+    pub offset: [f64; 2],
+    pub video_latency: f64,
+    pub shot_threshold: f32,
+    pub mic_highpass: bool,
+    /// When the aim point or zero last changed (Unix seconds), 0 = unknown.
+    pub calibrated_unix: u64,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Settings::default().capture_profile("", 0)
+    }
 }
 
 /// Allowed range of [`Settings::trace_after`] (s).
@@ -231,6 +263,90 @@ impl Default for Settings {
             trace_before: 1.5,
             trace_after: 0.4,
             live_trace: 1.0,
+            profiles: Vec::new(),
+            active_profile: None,
+        }
+    }
+}
+
+impl Settings {
+    /// The current calibration as a profile called `name`.
+    pub fn capture_profile(&self, name: &str, calibrated_unix: u64) -> Profile {
+        Profile {
+            name: name.to_string(),
+            target: self.target.clone(),
+            aim_point: self.aim_point,
+            offset: self.offset,
+            video_latency: self.video_latency,
+            shot_threshold: self.shot_threshold,
+            mic_highpass: self.mic_highpass,
+            calibrated_unix,
+        }
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    pub fn active(&self) -> Option<&Profile> {
+        self.active_profile.as_deref().and_then(|n| self.profile(n))
+    }
+
+    /// Makes profile `name` the current calibration. False if there is none.
+    pub fn load_profile(&mut self, name: &str) -> bool {
+        let Some(p) = self.profile(name).cloned() else { return false };
+        self.target = p.target;
+        self.aim_point = p.aim_point;
+        self.offset = p.offset;
+        self.video_latency = p.video_latency;
+        self.shot_threshold = p.shot_threshold;
+        self.mic_highpass = p.mic_highpass;
+        self.active_profile = Some(p.name);
+        true
+    }
+
+    /// Saves the current calibration as profile `name` (replacing one of
+    /// that name) and makes it active.
+    pub fn save_profile(&mut self, name: &str, now_unix: u64) {
+        let p = self.capture_profile(name, now_unix);
+        match self.profiles.iter_mut().find(|q| q.name == name) {
+            Some(q) => *q = p,
+            None => self.profiles.push(p),
+        }
+        self.active_profile = Some(name.to_string());
+    }
+
+    /// Writes the current calibration into the active profile; the
+    /// calibration date moves on only if aim point or zero changed.
+    pub fn sync_active_profile(&mut self, now_unix: u64) {
+        let Some(name) = self.active_profile.clone() else { return };
+        let mut p = self.capture_profile(&name, now_unix);
+        match self.profiles.iter_mut().find(|q| q.name == name) {
+            Some(q) => {
+                if q.aim_point == p.aim_point && q.offset == p.offset {
+                    p.calibrated_unix = q.calibrated_unix;
+                }
+                *q = p;
+            }
+            // The active profile was removed from the file: keep it.
+            None => self.profiles.push(p),
+        }
+    }
+
+    pub fn rename_profile(&mut self, old: &str, new: &str) {
+        if let Some(p) = self.profiles.iter_mut().find(|p| p.name == old) {
+            p.name = new.to_string();
+        }
+        if self.active_profile.as_deref() == Some(old) {
+            self.active_profile = Some(new.to_string());
+        }
+    }
+
+    /// Removes a profile; the current calibration stays as it is.
+    pub fn delete_profile(&mut self, name: &str) {
+        self.profiles.retain(|p| p.name != name);
+        if self.active_profile.as_deref() == Some(name) {
+            self.active_profile = None;
         }
     }
 }
@@ -308,6 +424,48 @@ mod tests {
         rec.format_version = FORMAT_VERSION + 1;
         let path = save_session(&dir, &rec).unwrap();
         assert!(matches!(load_session(&path), Err(StorageError::UnsupportedVersion(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_keep_each_calibration() {
+        let mut s = Settings { aim_point: [0.4, 0.6], offset: [1.0, -1.0], ..Default::default() };
+        s.save_profile("LG", 100);
+        s.target = TargetSpec::AIR_PISTOL_10M.name.to_string();
+        s.aim_point = [0.5, 0.7];
+        s.save_profile("LP", 200);
+        assert_eq!(s.active_profile.as_deref(), Some("LP"));
+
+        assert!(s.load_profile("LG"));
+        assert_eq!((s.aim_point, s.offset), ([0.4, 0.6], [1.0, -1.0]));
+        assert_eq!(s.target, TargetSpec::AIR_RIFLE_10M.name);
+        assert!(!s.load_profile("missing"));
+
+        // A threshold change keeps the calibration date, a new zero moves it.
+        s.shot_threshold = 0.1;
+        s.sync_active_profile(300);
+        assert_eq!(s.profile("LG").map(|p| (p.shot_threshold, p.calibrated_unix)), Some((0.1, 100)));
+        s.offset = [0.0, 0.0];
+        s.sync_active_profile(400);
+        assert_eq!(s.profile("LG").map(|p| (p.offset, p.calibrated_unix)), Some(([0.0, 0.0], 400)));
+        assert_eq!(s.profile("LP").map(|p| p.aim_point), Some([0.5, 0.7]));
+
+        s.rename_profile("LG", "LG Verein");
+        assert_eq!(s.active_profile.as_deref(), Some("LG Verein"));
+        s.delete_profile("LG Verein");
+        assert_eq!(s.active_profile, None);
+        assert_eq!(s.profiles.len(), 1);
+    }
+
+    #[test]
+    fn old_session_files_without_profile_still_load() {
+        let dir = temp_dir("noprofile");
+        let mut v = serde_json::to_value(SessionRecord::from_session(&session_with_shot(0.0), 5)).unwrap();
+        v.as_object_mut().unwrap().remove("profile");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session-5.json");
+        fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(load_session(&path).unwrap().profile, None);
         let _ = fs::remove_dir_all(&dir);
     }
 
