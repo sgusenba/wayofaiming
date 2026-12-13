@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::session::{Session, SessionConfig, Shot};
+use crate::session::{Session, SessionConfig, Shot, MAX_TRACE_SECONDS};
 use crate::target::TargetSpec;
 
 /// Bumped when the file layout changes incompatibly.
@@ -174,6 +174,39 @@ pub struct Settings {
     pub series_size: usize,
     /// Graphics: "auto", "directx", "opengl" or "software".
     pub renderer: String,
+    /// Seconds of aim trace stored before each shot.
+    pub trace_before: f64,
+    /// Seconds of aim trace stored after each shot (follow-through).
+    pub trace_after: f64,
+    /// Seconds of live trace drawn while aiming.
+    pub live_trace: f64,
+}
+
+/// Allowed range of [`Settings::trace_after`] (s).
+pub const TRACE_AFTER_RANGE: std::ops::RangeInclusive<f64> = 0.2..=3.0;
+/// Shortest [`Settings::trace_before`] and [`Settings::live_trace`] (s).
+pub const MIN_TRACE: f64 = 0.5;
+
+impl Settings {
+    /// Trace lengths limited to what is allowed: before + after at most
+    /// [`MAX_TRACE_SECONDS`], live trace at most that too.
+    pub fn clamp_traces(&mut self) {
+        self.trace_after = self.trace_after.clamp(*TRACE_AFTER_RANGE.start(), *TRACE_AFTER_RANGE.end());
+        self.trace_before = self.trace_before.clamp(MIN_TRACE, MAX_TRACE_SECONDS - self.trace_after);
+        self.live_trace = self.live_trace.clamp(MIN_TRACE, MAX_TRACE_SECONDS);
+    }
+
+    /// Recording settings for the live session.
+    pub fn session_config(&self) -> SessionConfig {
+        SessionConfig {
+            pre_shot: self.trace_before,
+            follow_through: self.trace_after,
+            video_latency: self.video_latency,
+            // Enough raw frames for the longest live trace.
+            history: self.live_trace.max(10.0),
+            ..Default::default()
+        }
+    }
 }
 
 impl Default for Settings {
@@ -195,13 +228,18 @@ impl Default for Settings {
             replay_speed: 0.5,
             series_size: 5,
             renderer: "auto".to_string(),
+            trace_before: 1.5,
+            trace_after: 0.4,
+            live_trace: 1.0,
         }
     }
 }
 
 /// Loads settings; a missing or broken file gives the defaults.
 pub fn load_settings(path: &Path) -> Settings {
-    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut s: Settings = fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    s.clamp_traces();
+    s
 }
 
 pub fn save_settings(path: &Path, settings: &Settings) -> Result<(), StorageError> {
@@ -271,6 +309,18 @@ mod tests {
         let path = save_session(&dir, &rec).unwrap();
         assert!(matches!(load_session(&path), Err(StorageError::UnsupportedVersion(_))));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_lengths_limited_to_20_s_total() {
+        let mut s = Settings { trace_before: 25.0, trace_after: 5.0, live_trace: 30.0, ..Default::default() };
+        s.clamp_traces();
+        assert_eq!((s.trace_before, s.trace_after, s.live_trace), (17.0, 3.0, 20.0));
+        let mut s = Settings { trace_before: 0.0, trace_after: 0.0, live_trace: 0.0, ..Default::default() };
+        s.clamp_traces();
+        assert_eq!((s.trace_before, s.trace_after, s.live_trace), (0.5, 0.2, 0.5));
+        let c = Settings { trace_before: 19.0, trace_after: 1.0, live_trace: 20.0, ..Default::default() }.session_config();
+        assert_eq!((c.pre_shot, c.follow_through, c.history), (19.0, 1.0, 20.0));
     }
 
     #[test]

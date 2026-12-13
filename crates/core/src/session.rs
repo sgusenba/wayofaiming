@@ -20,6 +20,9 @@ pub struct AimSample {
     pub pos: Option<[f64; 2]>,
 }
 
+/// Longest aim trace kept per shot (before + after the shot), seconds.
+pub const MAX_TRACE_SECONDS: f64 = 20.0;
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     /// Seconds of trace kept before each shot.
@@ -303,6 +306,24 @@ mod tests {
 
     fn session() -> Session {
         Session::new(TargetSpec::AIR_RIFLE_10M, SessionConfig { video_latency: 0.0, ..Default::default() })
+    }
+
+    #[test]
+    fn long_trace_of_20_seconds_is_kept() {
+        let config = SessionConfig { pre_shot: 19.0, follow_through: 1.0, video_latency: 0.0, ..Default::default() };
+        let mut s = Session::new(TargetSpec::AIR_RIFLE_10M, config);
+        for i in 0..=2500 {
+            s.push_frame(i as f64 * 0.01, Some([0.0, 0.0]));
+        }
+        s.push_shot(25.0);
+        for i in 2501..=3200 {
+            s.push_frame(i as f64 * 0.01, Some([0.0, 0.0]));
+        }
+        let shot = &s.shots()[0];
+        let span = shot.trace.last().unwrap().t - shot.trace.first().unwrap().t;
+        assert!((span - 20.0).abs() < 0.02, "span {span}");
+        // Live trace needs a history of at least its length.
+        assert_eq!(s.live_trace(20.0).count(), 2001);
     }
 
     #[test]

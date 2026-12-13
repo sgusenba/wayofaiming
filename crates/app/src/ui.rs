@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use wayofaiming_core::detect::{aim_point_radii_at, MarkDetection};
 use wayofaiming_core::series::{self, GroupStats};
-use wayofaiming_core::session::{AimPointCalibration, AimSample, Session, SessionConfig, Shot};
-use wayofaiming_core::storage::{self, SessionRecord, SessionSummary, Settings};
+use wayofaiming_core::session::{AimPointCalibration, AimSample, Session, SessionConfig, Shot, MAX_TRACE_SECONDS};
+use wayofaiming_core::storage::{self, SessionRecord, SessionSummary, Settings, MIN_TRACE, TRACE_AFTER_RANGE};
 use wayofaiming_core::target::TargetSpec;
 
 use crate::audio::{self, SharedThreshold};
@@ -21,8 +21,6 @@ use crate::Event;
 
 /// Shots used by "Centre group" calibration.
 const CALIBRATION_SHOTS: usize = 5;
-/// Seconds of live trace drawn while aiming.
-const LIVE_TRACE: f64 = 1.0;
 /// Frames drawn before the graphics backend counts as working.
 const GRAPHICS_OK_FRAMES: u32 = 5;
 /// Shot colours per series in the overview.
@@ -126,7 +124,7 @@ impl App {
     pub fn new(ctx: egui::Context, options: AppOptions, settings: Settings) -> Self {
         let (tx, rx) = mpsc::channel();
         let spec = TargetSpec::by_name(&settings.target).unwrap_or_default();
-        let mut live = Session::new(spec, SessionConfig { video_latency: settings.video_latency, ..Default::default() });
+        let mut live = Session::new(spec, settings.session_config());
         live.offset = settings.offset;
         let sessions_dir = options.data_dir.join("sessions");
         let mut app = Self {
@@ -821,11 +819,44 @@ impl App {
                 .on_hover_text("Shows only the current series on the target (it is cleared when the next series starts). 0: show all shots. Nothing is deleted; Overview shows everything.")
                 .changed();
         });
+        changed |= self.trace_settings(ui);
         if changed {
             self.save_settings();
         }
         ui.small("← → select shot, Space replay");
         self.shot_table(ui);
+    }
+
+    /// Trace lengths; returns whether one changed (already applied to the live session).
+    fn trace_settings(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        let st = &mut self.settings;
+        ui.horizontal(|ui| {
+            ui.label("Trace: before the shot");
+            changed |= ui
+                .add(egui::DragValue::new(&mut st.trace_before).range(MIN_TRACE..=MAX_TRACE_SECONDS - st.trace_after).speed(0.1).max_decimals(1).suffix(" s"))
+                .on_hover_text("Aim trace stored with each shot, before the shot. Before + after: at most 20 s.")
+                .changed();
+            ui.label("after");
+            changed |= ui
+                .add(egui::DragValue::new(&mut st.trace_after).range(TRACE_AFTER_RANGE).speed(0.05).max_decimals(1).suffix(" s"))
+                .on_hover_text("Follow-through stored after the shot (red in the trace).")
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Live trace while aiming");
+            changed |= ui
+                .add(egui::DragValue::new(&mut st.live_trace).range(MIN_TRACE..=MAX_TRACE_SECONDS).speed(0.1).max_decimals(1).suffix(" s"))
+                .changed();
+        });
+        if changed {
+            st.clamp_traces();
+            let c = st.session_config();
+            self.live.config.pre_shot = c.pre_shot;
+            self.live.config.follow_through = c.follow_through;
+            self.live.config.history = c.history;
+        }
+        changed
     }
 
     fn shot_table(&mut self, ui: &mut egui::Ui) {
@@ -1118,7 +1149,8 @@ impl App {
         if let Some(shot) = self.selected_shot() {
             let until = replay_t.unwrap_or(f64::INFINITY);
             let trace: Vec<AimSample> = shot.trace.iter().filter(|s| s.t <= until).map(|s| session.calibrated(*s)).collect();
-            draw_polyline(&painter, &trace, &to_screen, |t| shot_colour(t - shot.t));
+            let before = shot.t - shot.trace.first().map_or(shot.t, |s| s.t);
+            draw_polyline(&painter, &trace, &to_screen, |t| shot_colour(t - shot.t).gamma_multiply(fade(shot.t - t, 1.0, before)));
             if replay_t.is_some() {
                 if let Some(p) = trace.iter().rev().find_map(|s| s.pos) {
                     painter.circle_stroke(to_screen(p), 7.0, Stroke::new(2.5, Color32::WHITE));
@@ -1128,8 +1160,11 @@ impl App {
 
         // Live aim.
         if self.review.is_none() && replay_t.is_none() {
-            let live: Vec<AimSample> = self.live.live_trace(LIVE_TRACE).collect();
-            draw_polyline(&painter, &live, &to_screen, |_| Color32::from_rgb(40, 200, 90));
+            let len = self.settings.live_trace;
+            let live: Vec<AimSample> = self.live.live_trace(len).collect();
+            let now = live.last().map_or(0.0, |s| s.t);
+            // Older parts of a long live trace fade out.
+            draw_polyline(&painter, &live, &to_screen, |t| Color32::from_rgb(40, 200, 90).gamma_multiply(fade(now - t, 1.0, len)));
             if let Some(p) = live.last().and_then(|s| s.pos) {
                 painter.circle_stroke(to_screen(p), 6.0, Stroke::new(2.0, Color32::from_rgb(40, 200, 90)));
             }
@@ -1189,6 +1224,16 @@ fn series_row(ui: &mut egui::Ui, k: usize, g: &GroupStats, size: usize) {
 /// Meter position (0..1) of a level on a -60..0 dB scale.
 fn level_fraction(level: f32) -> f32 {
     ((20.0 * level.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// Opacity of a trace segment `age` seconds old: full for the last `full`
+/// seconds, then fading to 0.3 at `oldest`, so long traces stay readable.
+fn fade(age: f64, full: f64, oldest: f64) -> f32 {
+    if age <= full || oldest <= full {
+        1.0
+    } else {
+        (1.0 - 0.7 * ((age - full) / (oldest - full)).min(1.0)) as f32
+    }
 }
 
 /// Trace colour by time relative to the shot.
