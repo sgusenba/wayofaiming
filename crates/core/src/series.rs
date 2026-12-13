@@ -2,6 +2,7 @@
 //! overview: totals, ring totals, mean point of impact and group size.
 
 use crate::session::Session;
+use crate::target::TargetSpec;
 
 /// Index (0-based) of the series that shot index `i` (0-based) belongs to.
 /// A `size` of 0 means "no series": everything is series 0.
@@ -84,6 +85,12 @@ pub fn series_stats(session: &Session, size: usize) -> Vec<GroupStats> {
     (0..n).map(|k| group_stats(session, series_range(k, size, count))).collect()
 }
 
+/// Largest distance (mm) of the group centre from the target centre for
+/// which a calibration check counts as passed: a quarter ring.
+pub fn zero_tolerance(spec: &TargetSpec) -> f64 {
+    spec.ring_step / 4.0
+}
+
 /// Describes a mean point of impact as e.g. "1.2 mm right, 0.4 mm low".
 pub fn describe_offset(c: [f64; 2]) -> String {
     let h = if c[0] >= 0.0 { "right" } else { "left" };
@@ -95,7 +102,6 @@ pub fn describe_offset(c: [f64; 2]) -> String {
 mod tests {
     use super::*;
     use crate::session::{SessionConfig, Shot};
-    use crate::target::TargetSpec;
 
     fn session(positions: &[Option<[f64; 2]>]) -> Session {
         let shots = positions
@@ -145,6 +151,12 @@ mod tests {
         assert_eq!(st[1].shots, 2);
         assert_eq!(series_stats(&s, 0).len(), 1);
         assert!(series_stats(&session(&[]), 5).is_empty());
+    }
+
+    #[test]
+    fn check_tolerance_is_a_quarter_ring() {
+        assert_eq!(zero_tolerance(&TargetSpec::AIR_RIFLE_10M), 0.625);
+        assert_eq!(zero_tolerance(&TargetSpec::AIR_PISTOL_10M), 2.0);
     }
 
     #[test]

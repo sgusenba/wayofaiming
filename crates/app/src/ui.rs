@@ -1,6 +1,7 @@
 //! egui front end: target with live and per-shot aim trace, shot list,
 //! replay, saved sessions, device selection and settings.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,11 +9,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use wayofaiming_core::detect::{aim_point_radii_at, MarkDetection};
 use wayofaiming_core::series::{self, GroupStats};
+use wayofaiming_core::sound::{self, Verdict, MIN_CLICKS};
 use wayofaiming_core::session::{AimPointCalibration, AimSample, Session, SessionConfig, Shot, MAX_TRACE_SECONDS};
 use wayofaiming_core::storage::{self, SessionRecord, SessionSummary, Settings, MIN_TRACE, TRACE_AFTER_RANGE};
 use wayofaiming_core::target::TargetSpec;
 
-use crate::audio::{self, SharedThreshold};
+use crate::audio::{self, SharedThreshold, SoundMode, SoundReport};
 use crate::camera::{self, CameraHandle, Source};
 use crate::clock;
 use crate::graphics::{self, Graphics};
@@ -49,6 +51,39 @@ struct Review {
     session: Session,
     started_unix: u64,
     profile: Option<String>,
+}
+
+/// Trigger clicks taught in one go.
+const TEACH_CLICKS: usize = 5;
+/// Recent sounds kept for the WAV export.
+const RECENT_SOUNDS: usize = 30;
+
+/// Teaching the trigger sound (or noises).
+struct Teach {
+    noise: bool,
+    got: usize,
+    /// Model before teaching started, restored on cancel.
+    before: wayofaiming_core::sound::SoundModel,
+}
+
+/// A recent sound and what became of it.
+struct RecentSound {
+    report: SoundReport,
+    /// Shown verdict: from the audio thread, or computed for display.
+    verdict: Option<Verdict>,
+    label: &'static str,
+}
+
+/// Calibration check: shots aimed at the centre, scored with the current
+/// calibration but not added to the session.
+struct Check {
+    session: Session,
+    wanted: usize,
+}
+
+struct CheckResult {
+    stats: GroupStats,
+    tolerance: f64,
 }
 
 /// Profile name being typed, or a delete waiting for confirmation.
@@ -97,6 +132,10 @@ pub struct App {
     /// Show all shots and the session statistics instead of the current series.
     overview: bool,
     profile_edit: Option<ProfileEdit>,
+    teach: Option<Teach>,
+    sounds: VecDeque<RecentSound>,
+    check: Option<Check>,
+    check_result: Option<CheckResult>,
 
     zoom: f32,
     show_preview: bool,
@@ -163,6 +202,10 @@ impl App {
             auto_replay_due: None,
             overview: false,
             profile_edit: None,
+            teach: None,
+            sounds: VecDeque::new(),
+            check: None,
+            check_result: None,
             zoom: 2.0,
             show_preview: true,
             preview: None,
@@ -187,6 +230,7 @@ impl App {
             app.log(format!("Graphics: using {} ({why})", options.graphics.label()));
         }
         app.live_profile = app.settings.active_profile.clone();
+        app.apply_sound();
         app.restart_camera();
         app.restart_mic();
         if app.settings.auto_update {
@@ -367,8 +411,11 @@ impl App {
                     let [w, h] = size.map(|v| v as f64);
                     let aim_px = [self.settings.aim_point[0] * w, self.settings.aim_point[1] * h];
                     let r = self.live.spec.black_radius;
-                    let aim = mark.map(|m| aim_point_radii_at(&m, aim_px));
-                    self.live.push_frame(t, aim.map(|a| [a[0] * r, a[1] * r]));
+                    let aim = mark.map(|m| aim_point_radii_at(&m, aim_px)).map(|a| [a[0] * r, a[1] * r]);
+                    self.live.push_frame(t, aim);
+                    if let Some(c) = &mut self.check {
+                        c.session.push_frame(t, aim);
+                    }
                     if let Some(c) = &mut self.calibration {
                         c.push_frame(t, mark.map(|m| [m.center[0] / w, m.center[1] / h]));
                     }
@@ -377,6 +424,7 @@ impl App {
                     self.fps.tick(t);
                 }
                 Event::Shot { t } => self.register_shot(t),
+                Event::Sound(report) => self.on_sound(*report),
                 Event::AudioLevel(l) => self.audio_level = self.audio_level.max(l),
                 Event::Preview { width, height, gray } => {
                     let img = egui::ColorImage::from_gray([width, height], &gray);
@@ -391,6 +439,7 @@ impl App {
             }
         }
         self.update_calibration();
+        self.update_check();
         if self.live.shots().len() > shots_before {
             self.save_live();
             if self.review.is_none() {
@@ -407,10 +456,265 @@ impl App {
 
     /// A shot from the microphone or the shot key.
     fn register_shot(&mut self, t: f64) {
+        if let Some(c) = &mut self.check {
+            c.session.push_shot(t);
+            return;
+        }
         match &mut self.calibration {
             Some(c) => c.push_shot(t),
             None => self.live.push_shot(t),
         }
+    }
+
+    // ----- calibration check ---------------------------------------------
+
+    fn start_check(&mut self) {
+        let mut session = Session::new(self.live.spec.clone(), self.live.config.clone());
+        session.offset = self.live.offset;
+        self.check = Some(Check { session, wanted: self.settings.calibration_shots.max(1) });
+        self.check_result = None;
+        self.back_to_live();
+    }
+
+    /// Finishes the check once enough shots with a position are in.
+    fn update_check(&mut self) {
+        let Some(c) = &self.check else { return };
+        let shots = c.session.shots();
+        let scored = shots.iter().filter(|s| s.raw_pos.is_some()).count();
+        if scored < c.wanted {
+            if shots.iter().any(|s| s.raw_pos.is_none()) && self.status.last().is_none_or(|s| !s.starts_with("Check shot without")) {
+                self.log("Check shot without target in view, ignored");
+            }
+            return;
+        }
+        let stats = series::group_stats(&c.session, 0..shots.len());
+        let tolerance = series::zero_tolerance(&c.session.spec);
+        if let Some(m) = stats.centre {
+            let verdict = if m[0].hypot(m[1]) <= tolerance { "OK" } else { "off" };
+            self.log(format!("Calibration check {verdict}: {}", series::describe_offset(m)));
+        }
+        self.check = None;
+        self.check_result = Some(CheckResult { stats, tolerance });
+    }
+
+    fn check_section(&mut self, ui: &mut egui::Ui) {
+        if let Some(c) = &self.check {
+            let done = c.session.shots().iter().filter(|s| s.raw_pos.is_some()).count();
+            ui.colored_label(
+                Color32::from_rgb(240, 200, 40),
+                format!("Check shot {} of {}: aim at the centre with your sights and release. Nothing is changed.", done + 1, c.wanted),
+            );
+            if ui.button("Cancel check").clicked() {
+                self.check = None;
+            }
+            return;
+        }
+        let Some(r) = &self.check_result else { return };
+        let Some(m) = r.stats.centre else { return };
+        let dist = m[0].hypot(m[1]);
+        let ok = dist <= r.tolerance;
+        let (colour, text) = if ok {
+            (Color32::from_rgb(90, 200, 120), "Calibration OK")
+        } else {
+            (Color32::from_rgb(240, 160, 40), "Calibration is off")
+        };
+        ui.colored_label(colour, format!("{text}: group centre {} ({dist:.1} mm, limit {:.2} mm)", series::describe_offset(m), r.tolerance));
+        ui.small(format!("{} shots, group size {:.1} mm. A wide group makes the result less certain.", r.stats.scored, r.stats.extreme_spread));
+        let mut close = false;
+        ui.horizontal(|ui| {
+            if !ok {
+                if ui.button("Correct zero").on_hover_text("Moves the zero by the group centre, like Centre group").clicked() {
+                    self.live.offset = [self.live.offset[0] - m[0], self.live.offset[1] - m[1]];
+                    self.save_settings();
+                    self.save_live();
+                    self.log(format!("Zero corrected by {}", series::describe_offset([-m[0], -m[1]])));
+                    close = true;
+                }
+                if ui.button("Recalibrate").on_hover_text("Calibration shots: sets the aim point anew").clicked() {
+                    self.start_calibration();
+                    close = true;
+                }
+            }
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.check_result = None;
+        }
+    }
+
+    // ----- trigger sound -------------------------------------------------
+
+    /// Hands the learned sound and its settings to the audio thread.
+    fn apply_sound(&self) {
+        self.threshold.set_sound(&self.settings.trigger_sound, self.settings.trigger_filter, self.settings.trigger_min_match);
+        self.threshold.set_mode(if self.teach.is_some() { SoundMode::Teach } else { SoundMode::Shoot });
+    }
+
+    fn on_sound(&mut self, report: SoundReport) {
+        let label = match &mut self.teach {
+            Some(t) => {
+                t.got += 1;
+                if t.noise {
+                    self.settings.trigger_sound.add_noise(report.features.clone());
+                    "noise"
+                } else {
+                    self.settings.trigger_sound.add_click(report.features.clone());
+                    "trigger"
+                }
+            }
+            None => match report.verdict {
+                Some(v) if v.accepted => "shot",
+                Some(_) => "ignored",
+                None => "sound",
+            },
+        };
+        let verdict = report.verdict.or_else(|| self.settings.trigger_sound.verdict(&report.features, self.settings.trigger_min_match));
+        self.sounds.push_back(RecentSound { report, verdict, label });
+        if self.sounds.len() > RECENT_SOUNDS {
+            self.sounds.pop_front();
+        }
+        if label == "ignored" {
+            if let Some(v) = verdict {
+                self.log(format!("Noise ignored (trigger match {:.0} %)", v.trigger));
+            }
+        }
+        if let Some(t) = &self.teach {
+            if !t.noise && t.got >= TEACH_CLICKS {
+                self.teach = None;
+                self.settings.trigger_filter = true;
+                self.save_settings();
+                self.apply_sound();
+                self.log("Trigger sound learned; only matching sounds count as shots now");
+            }
+        }
+    }
+
+    fn start_teach(&mut self, noise: bool) {
+        let before = self.settings.trigger_sound.clone();
+        if !noise {
+            self.settings.trigger_sound.clicks.clear();
+        }
+        self.teach = Some(Teach { noise, got: 0, before });
+        self.apply_sound();
+    }
+
+    fn end_teach(&mut self, keep: bool) {
+        if let Some(t) = self.teach.take() {
+            if !keep || (!t.noise && !self.settings.trigger_sound.is_trained()) {
+                self.settings.trigger_sound = t.before;
+            }
+        }
+        self.save_settings();
+        self.apply_sound();
+    }
+
+    fn trigger_sound_section(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Trigger sound");
+        if let Some(t) = &self.teach {
+            let text = if t.noise {
+                format!(
+                    "Make the noises that caused false shots (cable, putting the gun down, …), each a second apart. {} recorded.",
+                    t.got
+                )
+            } else {
+                format!("Release the trigger {TEACH_CLICKS} times, about a second apart ({} of {TEACH_CLICKS}).", t.got)
+            };
+            ui.colored_label(Color32::from_rgb(240, 200, 40), text);
+            ui.small("Meanwhile the microphone counts no shots. Sounds must cross the shot threshold (white line).");
+            let noise = t.noise;
+            ui.horizontal(|ui| {
+                if noise && ui.button("Done").clicked() {
+                    self.end_teach(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.end_teach(false);
+                }
+            });
+            return;
+        }
+        let m = &self.settings.trigger_sound;
+        ui.small(if m.is_trained() {
+            format!("Learned: {} trigger clicks, {} noises.", m.clicks.len(), m.noises.len())
+        } else {
+            "Not learned. Teach it to tell the trigger from cable knocks and other noises.".to_string()
+        });
+        let trained = m.is_trained();
+        let has_noises = !m.noises.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Learn trigger").on_hover_text(format!("Release the trigger {TEACH_CLICKS} times; replaces the learned clicks")).clicked() {
+                self.start_teach(false);
+            }
+            if ui
+                .add_enabled(trained, egui::Button::new("Learn noises"))
+                .on_hover_text("Teach the sounds that caused false shots, so they are ignored")
+                .clicked()
+            {
+                self.start_teach(true);
+            }
+            if has_noises && ui.small_button("Forget noises").clicked() {
+                self.settings.trigger_sound.noises.clear();
+                self.save_settings();
+                self.apply_sound();
+            }
+            if trained && ui.small_button("Forget all").clicked() {
+                self.settings.trigger_sound = Default::default();
+                self.settings.trigger_filter = false;
+                self.save_settings();
+                self.apply_sound();
+            }
+        });
+        let mut changed = false;
+        ui.add_enabled_ui(trained, |ui| {
+            changed |= ui
+                .checkbox(&mut self.settings.trigger_filter, "Only count the learned trigger sound")
+                .on_hover_text(format!("Needs at least {MIN_CLICKS} learned clicks"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut self.settings.trigger_min_match, 5.0..=95.0).max_decimals(0).suffix(" %").text("min. match"))
+                .on_hover_text("How similar a sound must be to the learned trigger. Higher: fewer false shots, but a real shot may be missed.")
+                .changed();
+        });
+        if changed {
+            self.save_settings();
+            self.apply_sound();
+        }
+        if let Some(s) = self.sounds.back() {
+            let text = match (s.label, s.verdict) {
+                ("shot", Some(v)) => format!("Last sound: trigger match {:.0} % → shot", v.trigger),
+                ("ignored", Some(v)) => format!(
+                    "Last sound: trigger match {:.0} %{} → ignored",
+                    v.trigger,
+                    v.noise.map_or_else(String::new, |n| format!(", noise {n:.0} %"))
+                ),
+                (_, Some(v)) => format!("Last sound: trigger match {:.0} %", v.trigger),
+                _ => "Last sound: (no learned trigger sound)".to_string(),
+            };
+            ui.small(text);
+        }
+        if !self.sounds.is_empty() && ui.small_button(format!("Save last {} sounds (WAV)", self.sounds.len())).on_hover_text("For checking or for sending in to improve the detection").clicked() {
+            self.export_sounds();
+        }
+    }
+
+    /// Writes the recent sounds as WAV files into a new folder in Documents.
+    fn export_sounds(&mut self) {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let dir = self.export_dir.join(format!("wayofaiming-sounds-{stamp}"));
+        let result = std::fs::create_dir_all(&dir).and_then(|()| {
+            for (i, s) in self.sounds.iter().enumerate() {
+                let pct = s.verdict.map_or_else(String::new, |v| format!("-{:.0}pct", v.trigger));
+                let path = dir.join(format!("{:02}-{}{pct}.wav", i + 1, s.label));
+                std::fs::write(path, sound::wav_bytes(&s.report.clip, s.report.rate))?;
+            }
+            Ok(())
+        });
+        let msg = match result {
+            Ok(()) => format!("Saved {} sounds in {}", self.sounds.len(), dir.display()),
+            Err(e) => format!("Saving sounds failed: {e}"),
+        };
+        self.log(msg);
     }
 
     // ----- aim point calibration ----------------------------------------
@@ -652,6 +956,9 @@ impl App {
             self.threshold.set_highpass(hp);
             self.save_settings();
         }
+        ui.separator();
+        self.trigger_sound_section(ui);
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("Shot key");
             let text = if self.learning_key {
@@ -707,6 +1014,8 @@ impl App {
         self.live.config.video_latency = self.settings.video_latency;
         self.threshold.set(self.settings.shot_threshold);
         self.threshold.set_highpass(self.settings.mic_highpass);
+        self.teach = None;
+        self.apply_sound();
         self.save_settings();
         self.log(format!("Profile \"{name}\" loaded"));
     }
@@ -900,7 +1209,7 @@ impl App {
                 self.calibration = None;
                 self.settings.aim_point = self.aim_before_calibration;
             }
-        } else {
+        } else if self.check.is_none() {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(self.review.is_none(), |ui| {
                     if ui
@@ -913,7 +1222,17 @@ impl App {
                 });
                 ui.add(egui::DragValue::new(&mut self.settings.calibration_shots).range(1..=10).suffix(" shots"));
             });
+            ui.add_enabled_ui(self.review.is_none(), |ui| {
+                if ui
+                    .button("Check calibration")
+                    .on_hover_text("Shoot a few shots aimed at the centre; shows whether the calibration still fits. Changes nothing unless you choose to correct.")
+                    .clicked()
+                {
+                    self.start_check();
+                }
+            });
         }
+        self.check_section(ui);
 
         let mut p = self.settings.aim_point.map(|v| v * 100.0);
         let [w, h] = self.frame_size.map(|v| v.max(1) as f64);
