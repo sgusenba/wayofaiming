@@ -43,6 +43,11 @@ and red (follow-through).
   appears at the moment of the shot. *Replay speed* is adjustable from 0.1×
   to 2× (1× = real time).
   Keys: `←` `→` previous/next shot, `Space` replay (or stop it).
+- **Trace length** (under *Shots*): how much aim trace is stored with each
+  shot before the shot (default 1.5 s) and after it (follow-through, default
+  0.4 s), together up to 20 s, and how long the live trace is while aiming
+  (0.5-20 s). Older parts of a long trace are drawn fainter. Applies to new
+  shots; saved sessions keep the length they were recorded with.
 - **Auto replay** (switch on under *Shots*) replays every shot by itself a
   chosen time after the shot (e.g. 4 s), so you can analyse it straight
   away. The target shows a countdown; `Space` or a new shot cancels it.
