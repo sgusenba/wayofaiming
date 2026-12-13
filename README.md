@@ -204,6 +204,21 @@ sudo apt install mingw-w64
 cargo build --release --target x86_64-pc-windows-gnu -p wayofaiming
 ```
 
+## Profiles (one calibration per gun)
+
+The calibration is remembered between runs: aim point, zero (*Centre
+group*), target, video latency and shot detection stay until you calibrate
+again or press *Reset calibration*.
+
+To switch between guns or shooting positions, save each calibration as a
+**profile** (*Target & calibration* → *Save as new profile*, e.g. "LG club",
+"LP home"). The profile in use is kept up to date with every change, shows
+when it was last calibrated, and is remembered at the next start. Picking
+another profile loads its calibration and starts a new session, so shots of
+two guns are never mixed; saved sessions show their profile. *Rename* and
+*Delete* manage the list (deleting keeps the current calibration). *none*
+works as before, without a profile.
+
 ## Calibration
 
 1. **Video latency**: audio arrives faster than video. Shots will look
