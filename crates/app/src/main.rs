@@ -31,7 +31,9 @@ pub enum Event {
     /// aim point using the calibrated aim point in the image.
     Frame { t: f64, size: [usize; 2], mark: Option<MarkDetection> },
     Preview { width: usize, height: usize, gray: Vec<u8> },
-    Shot { t: f64 },
+    /// A shot. `checked`: from the microphone, so it counts only if it
+    /// passes the shot rules (on the target, time since the last shot).
+    Shot { t: f64, checked: bool },
     /// A sound loud enough for the shot detector, cut out of the signal.
     Sound(Box<audio::SoundReport>),
     AudioLevel(f32),

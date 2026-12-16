@@ -10,8 +10,8 @@ use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Text
 use wayofaiming_core::detect::{aim_point_radii_at, MarkDetection, MarkFilter};
 use wayofaiming_core::series::{self, GroupStats};
 use wayofaiming_core::sound::{self, Verdict, MIN_CLICKS};
-use wayofaiming_core::session::{AimPointCalibration, AimSample, Session, SessionConfig, Shot, MAX_TRACE_SECONDS};
-use wayofaiming_core::storage::{self, SessionRecord, SessionSummary, Settings, MIN_TRACE, TRACE_AFTER_RANGE};
+use wayofaiming_core::session::{AimPointCalibration, AimSample, Session, SessionConfig, Shot, MAX_TRACE_SECONDS, ON_TARGET_HOLD};
+use wayofaiming_core::storage::{self, SessionRecord, SessionSummary, Settings, MIN_TRACE, SHOT_INTERVAL_RANGE, TRACE_AFTER_RANGE};
 use wayofaiming_core::target::TargetSpec;
 
 use crate::audio::{self, SharedThreshold, SoundMode, SoundReport};
@@ -459,7 +459,7 @@ impl App {
                     self.frame_size = size;
                     self.fps.tick(t);
                 }
-                Event::Shot { t } => self.register_shot(t),
+                Event::Shot { t, checked } => self.register_shot(t, checked),
                 Event::Sound(report) => self.on_sound(*report),
                 Event::AudioLevel(l) => self.audio_level = self.audio_level.max(l),
                 Event::Preview { width, height, gray } => {
@@ -473,6 +473,13 @@ impl App {
                 Event::Status(s) => self.log(s),
                 Event::Update(u) => self.update = u,
             }
+        }
+        let mut rejected = self.live.take_rejected();
+        if let Some(c) = &mut self.check {
+            rejected.extend(c.session.take_rejected());
+        }
+        for (_, why) in rejected {
+            self.log(format!("Sound not counted as a shot: {why}"));
         }
         self.update_calibration();
         self.update_check();
@@ -490,15 +497,17 @@ impl App {
         }
     }
 
-    /// A shot from the microphone or the shot key.
-    fn register_shot(&mut self, t: f64) {
+    /// A shot from the microphone (`checked`: must pass the shot rules) or
+    /// the shot key.
+    fn register_shot(&mut self, t: f64, checked: bool) {
+        let push = |s: &mut Session| if checked { s.push_checked_shot(t) } else { s.push_shot(t) };
         if let Some(c) = &mut self.check {
-            c.session.push_shot(t);
+            push(&mut c.session);
             return;
         }
         match &mut self.calibration {
             Some(c) => c.push_shot(t),
-            None => self.live.push_shot(t),
+            None => push(&mut self.live),
         }
     }
 
@@ -578,6 +587,33 @@ impl App {
         });
         if close {
             self.check_result = None;
+        }
+    }
+
+    // ----- shot rules ----------------------------------------------------
+
+    /// When a sound from the microphone counts as a shot.
+    fn shot_rules_section(&mut self, ui: &mut egui::Ui) {
+        let mut changed = ui
+            .checkbox(&mut self.settings.only_on_target, "Only count shots while aiming at the target")
+            .on_hover_text(format!(
+                "The aim must be on the target at the sound and for most of the {ON_TARGET_HOLD:.0} s before it. \
+                 Clicks from cocking, reloading or putting the gun down don't count."
+            ))
+            .changed();
+        ui.horizontal(|ui| {
+            ui.label("Min. time between shots");
+            changed |= ui
+                .add(egui::DragValue::new(&mut self.settings.min_shot_interval).range(SHOT_INTERVAL_RANGE).speed(0.2).max_decimals(1).suffix(" s"))
+                .on_hover_text("A sound sooner than this after the last shot doesn't count. 0: off. The shot key always counts.")
+                .changed();
+        });
+        if changed {
+            self.live.config.rules = self.settings.shot_rules();
+            if let Some(c) = &mut self.check {
+                c.session.config.rules = self.settings.shot_rules();
+            }
+            self.save_settings();
         }
     }
 
@@ -921,7 +957,7 @@ impl App {
         // button or starts a replay.
         if let Some(key) = self.settings.shot_key.as_deref().and_then(egui::Key::from_name) {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-                self.register_shot(clock::now());
+                self.register_shot(clock::now(), false);
             }
         }
         let n = self.view().shots().len();
@@ -1086,6 +1122,7 @@ impl App {
             self.threshold.set_highpass(hp);
             self.save_settings();
         }
+        self.shot_rules_section(ui);
         ui.separator();
         self.trigger_sound_section(ui);
         ui.separator();

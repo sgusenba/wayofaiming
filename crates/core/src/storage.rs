@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::session::{Session, SessionConfig, Shot, MAX_TRACE_SECONDS};
+use crate::session::{Session, SessionConfig, Shot, ShotRules, MAX_TRACE_SECONDS};
 use crate::sound::SoundModel;
 use crate::target::TargetSpec;
 
@@ -200,7 +200,14 @@ pub struct Settings {
     /// Size of the target's black in the camera image (radius / image
     /// width), 0 = not known yet. Used to ignore other dark spots.
     pub mark_size: f64,
+    /// Count a microphone shot only while aiming at the target.
+    pub only_on_target: bool,
+    /// Seconds a microphone shot must come after the last shot (0: off).
+    pub min_shot_interval: f64,
 }
+
+/// Allowed range of [`Settings::min_shot_interval`] (s).
+pub const SHOT_INTERVAL_RANGE: std::ops::RangeInclusive<f64> = 0.0..=120.0;
 
 /// A named calibration: everything that belongs to one gun with its
 /// camera mount (target, aim point, zero, latency, trigger sound).
@@ -242,6 +249,11 @@ impl Settings {
         self.live_trace = self.live_trace.clamp(MIN_TRACE, MAX_TRACE_SECONDS);
     }
 
+    /// Checks for microphone shots.
+    pub fn shot_rules(&self) -> ShotRules {
+        ShotRules { on_target: self.only_on_target, min_interval: self.min_shot_interval.clamp(*SHOT_INTERVAL_RANGE.start(), *SHOT_INTERVAL_RANGE.end()) }
+    }
+
     /// Recording settings for the live session.
     pub fn session_config(&self) -> SessionConfig {
         SessionConfig {
@@ -250,6 +262,7 @@ impl Settings {
             video_latency: self.video_latency,
             // Enough raw frames for the longest live trace.
             history: self.live_trace.max(10.0),
+            rules: self.shot_rules(),
             ..Default::default()
         }
     }
@@ -283,6 +296,8 @@ impl Default for Settings {
             trigger_filter: false,
             trigger_min_match: 50.0,
             mark_size: 0.0,
+            only_on_target: true,
+            min_shot_interval: 10.0,
         }
     }
 }

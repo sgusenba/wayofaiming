@@ -2,11 +2,13 @@
 //! "Save last sounds (WAV)": file names say whether the app counted each as
 //! a shot. The microphone limited every sound at about 70 %.
 //!
-//! The shooter marked [`NOT_TRIGGER`] as false triggers. Five of them were
-//! counted as shots (1, 5, 10, 13, 30) and sound just like the real trigger
-//! releases (same ringing at about 1.2, 1.8 and 2.8 kHz): the sound alone
-//! can't tell them apart, so they are left out here. The ignored sounds are
-//! dull thumps (mostly below 150 Hz).
+//! There are two kinds of sound: a ringing click (about 1.2, 1.8 and
+//! 2.8 kHz) and a dull thump (mostly below 150 Hz). The shooter marked
+//! [`NOT_TRIGGER`] as not a trigger release (putting the gun down, cocking,
+//! reloading); all others were real trigger releases, of both kinds. So the
+//! sound alone can't tell a shot from handling: the session's shot rules
+//! (on the target, time since the last shot) do that. These tests only
+//! check that the fingerprint tells the two kinds of sound apart.
 
 use std::path::PathBuf;
 
@@ -43,17 +45,14 @@ fn fingerprint(clip: &[f32], rate: f64) -> Vec<f32> {
 }
 
 #[test]
-fn thumps_score_far_below_trigger_clicks() {
+fn fingerprint_tells_clicks_from_thumps() {
     let rec = recordings();
     assert_eq!(rec.len(), 30);
-    // No. 12 was ignored but sounds like a short trigger click with an echo,
-    // so it is left out too.
-    let fps: Vec<(bool, Vec<f32>)> = rec
-        .iter()
-        .filter(|(n, _, _)| number(n) != 12 && !(n.contains("shot") && NOT_TRIGGER.contains(&number(n))))
-        .map(|(n, c, r)| (n.contains("shot"), fingerprint(c, *r)))
-        .collect();
-    assert_eq!(fps.iter().filter(|(shot, _)| *shot).count(), 14);
+    assert_eq!(NOT_TRIGGER.len(), 7);
+    // The app's verdict sorts them by kind ("shot": click, "ignored": thump),
+    // except no. 12, a short click with an echo that was ignored.
+    let fps: Vec<(bool, Vec<f32>)> =
+        rec.iter().filter(|(n, _, _)| number(n) != 12).map(|(n, c, r)| (n.contains("shot"), fingerprint(c, *r))).collect();
     let mut model = SoundModel::default();
     for (_, f) in fps.iter().filter(|(shot, _)| *shot).take(10) {
         model.add_click(f.clone());
@@ -69,7 +68,7 @@ fn thumps_score_far_below_trigger_clicks() {
         }
     }
     assert!(worst_thump < 20.0, "a thump scored {worst_thump:.0} %");
-    assert!(worst_shot > 60.0, "a shot scored {worst_shot:.0} %");
+    assert!(worst_shot > 60.0, "a click scored {worst_shot:.0} %");
 
     // The band below 150 Hz widens the gap over the old fingerprint.
     let mut legacy = SoundModel::default();
