@@ -183,7 +183,7 @@ where
             // sound to be cut out).
             if mode == SoundMode::Shoot && model.is_none() {
                 for &(_, t) in &hits {
-                    let _ = tx.send(Event::Shot { t });
+                    let _ = tx.send(Event::Shot { t, checked: true });
                 }
             }
             for ev in capture.push(&mono, &hits) {
@@ -192,7 +192,7 @@ where
                     if let Some((m, min)) = &model {
                         verdict = m.verdict(&ev.features, *min);
                         if verdict.is_none_or(|v| v.accepted) {
-                            let _ = tx.send(Event::Shot { t: ev.t });
+                            let _ = tx.send(Event::Shot { t: ev.t, checked: true });
                         } else {
                             // A noise: the real shot may follow right after it.
                             detector.allow_next_after(ev.t + 0.15);

@@ -6,6 +6,11 @@
 //! finalised once video up to a short follow-through window after it has
 //! arrived, so the aim at the moment of the shot is always interpolated
 //! from frames on both sides.
+//!
+//! Microphone shots can be checked before they count (see [`ShotRules`]):
+//! only while aiming at the target, and not too soon after the last shot.
+//! Cocking, reloading or putting the gun down can click just like the
+//! trigger, but then the gun is not held on the target.
 
 use std::collections::VecDeque;
 
@@ -35,11 +40,46 @@ pub struct SessionConfig {
     pub max_gap: f64,
     /// Seconds of live trace kept for display.
     pub history: f64,
+    /// Checks a microphone shot must pass to count.
+    pub rules: ShotRules,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self { pre_shot: 1.5, follow_through: 0.4, video_latency: 0.05, max_gap: 0.1, history: 10.0 }
+        Self { pre_shot: 1.5, follow_through: 0.4, video_latency: 0.05, max_gap: 0.1, history: 10.0, rules: ShotRules::default() }
+    }
+}
+
+/// Checks a shot from the microphone must pass. Default: none.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ShotRules {
+    /// The aim must be on the target face at the shot and for most of
+    /// [`ON_TARGET_HOLD`] before it.
+    pub on_target: bool,
+    /// Seconds that must pass after the last shot (0: no limit).
+    pub min_interval: f64,
+}
+
+/// How long the aim must have been on the target before a shot (s).
+pub const ON_TARGET_HOLD: f64 = 1.0;
+/// Share of the frames in that time that must show the aim on the target.
+const ON_TARGET_SHARE: f64 = 0.8;
+
+/// Why a microphone shot did not count.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rejection {
+    /// Not aiming at the target (gun lowered, cocking, reloading, ...).
+    OffTarget,
+    /// Only this many seconds after the last shot.
+    TooSoon(f64),
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OffTarget => write!(f, "not aiming at the target"),
+            Self::TooSoon(dt) => write!(f, "only {dt:.1} s after the last shot"),
+        }
     }
 }
 
@@ -74,8 +114,11 @@ pub struct Session {
     /// Added to every raw position (mm). Set by calibration.
     pub offset: [f64; 2],
     samples: VecDeque<AimSample>,
-    pending: Vec<f64>,
+    /// Shot times waiting for follow-through video, and whether to check
+    /// them against [`SessionConfig::rules`].
+    pending: Vec<(f64, bool)>,
     shots: Vec<Shot>,
+    rejected: Vec<(f64, Rejection)>,
 }
 
 impl Session {
@@ -97,18 +140,63 @@ impl Session {
         self.finalize_ready();
     }
 
-    /// Registers a shot at audio capture time `t`.
+    /// Registers a shot at audio capture time `t` (e.g. the shot key):
+    /// it always counts.
     pub fn push_shot(&mut self, t: f64) {
-        self.pending.push(t);
+        self.pending.push((t, false));
         self.finalize_ready();
+    }
+
+    /// Registers a shot heard by the microphone at capture time `t`. It
+    /// counts only if it passes [`SessionConfig::rules`]; otherwise it ends
+    /// up in [`Self::take_rejected`].
+    pub fn push_checked_shot(&mut self, t: f64) {
+        self.pending.push((t, true));
+        self.finalize_ready();
+    }
+
+    /// Microphone shots that did not count since the last call.
+    pub fn take_rejected(&mut self) -> Vec<(f64, Rejection)> {
+        std::mem::take(&mut self.rejected)
+    }
+
+    /// Why a microphone shot at `t` must not count, if it must not.
+    fn check(&self, t: f64) -> Option<Rejection> {
+        let rules = self.config.rules;
+        if rules.min_interval > 0.0 {
+            if let Some(last) = self.shots.last() {
+                // A negative gap: the clock restarted; don't block forever.
+                let dt = t - last.t;
+                if (0.0..rules.min_interval).contains(&dt) {
+                    return Some(Rejection::TooSoon(dt));
+                }
+            }
+        }
+        if rules.on_target {
+            let on = |p: Option<[f64; 2]>| p.is_some_and(|p| self.spec.score(self.apply_offset(p)) > 0.0);
+            let hold: Vec<&AimSample> = self.samples.iter().filter(|s| s.t >= t - ON_TARGET_HOLD && s.t <= t).collect();
+            let share = hold.iter().filter(|s| on(s.pos)).count() as f64 / hold.len().max(1) as f64;
+            // Around the shot (a single lost frame doesn't matter).
+            let near: Vec<Option<[f64; 2]>> = self.samples.iter().filter(|s| (s.t - t).abs() <= self.config.max_gap && s.pos.is_some()).map(|s| s.pos).collect();
+            if share < ON_TARGET_SHARE || near.is_empty() || !near.iter().all(|p| on(*p)) {
+                return Some(Rejection::OffTarget);
+            }
+        }
+        None
     }
 
     fn finalize_ready(&mut self) {
         let Some(latest) = self.samples.back().map(|s| s.t) else { return };
         let follow = self.config.follow_through;
-        let (ready, waiting): (Vec<f64>, Vec<f64>) = self.pending.iter().partition(|&&t| latest >= t + follow);
+        let (ready, waiting): (Vec<_>, Vec<_>) = self.pending.iter().partition(|&&(t, _)| latest >= t + follow);
         self.pending = waiting;
-        for t in ready {
+        for (t, checked) in ready {
+            if checked {
+                if let Some(why) = self.check(t) {
+                    self.rejected.push((t, why));
+                    continue;
+                }
+            }
             let trace: Vec<AimSample> = self
                 .samples
                 .iter()
@@ -198,6 +286,7 @@ impl Session {
         self.samples.clear();
         self.pending.clear();
         self.shots.clear();
+        self.rejected.clear();
     }
 
     /// CSV with one row per shot.
@@ -445,5 +534,98 @@ mod tests {
         let b = s.metrics(&s.shots()[1]).unwrap().pos;
         assert!((a[0] + 1.0).abs() < 1e-9 && (b[0] - 1.0).abs() < 1e-9 && a[1].abs() < 1e-9);
         assert!(s.shots_csv().lines().count() == 3);
+    }
+
+    fn ruled(on_target: bool, min_interval: f64) -> Session {
+        let config = SessionConfig { video_latency: 0.0, rules: ShotRules { on_target, min_interval }, ..Default::default() };
+        Session::new(TargetSpec::AIR_RIFLE_10M, config)
+    }
+
+    /// 100 fps from `from` to `to` (s), aim from `aim(t)`.
+    fn frames(s: &mut Session, from: f64, to: f64, aim: impl Fn(f64) -> Option<[f64; 2]>) {
+        let mut i = (from * 100.0).round() as i64;
+        while (i as f64) / 100.0 <= to {
+            let t = i as f64 / 100.0;
+            s.push_frame(t, aim(t));
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn shot_while_aiming_counts() {
+        let mut s = ruled(true, 10.0);
+        frames(&mut s, 0.0, 3.0, |_| Some([3.0, -2.0]));
+        s.push_checked_shot(2.0);
+        frames(&mut s, 3.01, 4.0, |_| Some([3.0, -2.0]));
+        assert_eq!(s.shots().len(), 1);
+        assert!(s.take_rejected().is_empty());
+    }
+
+    #[test]
+    fn click_without_target_in_view_is_rejected() {
+        let mut s = ruled(true, 0.0);
+        // Gun lowered for cocking: no target in the camera.
+        frames(&mut s, 0.0, 3.0, |_| None);
+        s.push_checked_shot(2.0);
+        frames(&mut s, 3.01, 4.0, |_| None);
+        assert!(s.shots().is_empty());
+        assert_eq!(s.take_rejected(), vec![(2.0, Rejection::OffTarget)]);
+        assert!(s.take_rejected().is_empty());
+    }
+
+    #[test]
+    fn click_while_swinging_onto_or_off_the_target_is_rejected() {
+        let mut s = ruled(true, 0.0);
+        // Target only in view from 1.7 s on: not held on it long enough.
+        frames(&mut s, 0.0, 3.0, |t| (t >= 1.7).then_some([0.0, 0.0]));
+        s.push_checked_shot(2.0);
+        // Aim off the target face (150 mm out), though the black is in view.
+        frames(&mut s, 3.01, 6.0, |_| Some([150.0, 0.0]));
+        s.push_checked_shot(5.0);
+        frames(&mut s, 6.01, 7.0, |_| Some([150.0, 0.0]));
+        assert!(s.shots().is_empty());
+        assert_eq!(s.take_rejected().len(), 2);
+    }
+
+    #[test]
+    fn short_dropouts_while_aiming_are_fine() {
+        let mut s = ruled(true, 0.0);
+        // Every tenth frame without the mark.
+        frames(&mut s, 0.0, 3.0, |t| ((t * 100.0).round() as i64 % 10 != 0).then_some([1.0, 1.0]));
+        s.push_checked_shot(2.005);
+        frames(&mut s, 3.01, 4.0, |_| Some([1.0, 1.0]));
+        assert_eq!(s.shots().len(), 1);
+    }
+
+    #[test]
+    fn second_shot_too_soon_is_rejected() {
+        let mut s = ruled(false, 10.0);
+        frames(&mut s, 0.0, 1.0, |_| Some([0.0, 0.0]));
+        s.push_checked_shot(0.5);
+        frames(&mut s, 1.01, 30.0, |_| Some([0.0, 0.0]));
+        s.push_checked_shot(4.0); // cocking click after the shot
+        s.push_checked_shot(12.0);
+        s.push_checked_shot(20.0); // 8 s after the last counted shot
+        s.push_checked_shot(22.5);
+        frames(&mut s, 30.01, 31.0, |_| Some([0.0, 0.0]));
+        let times: Vec<f64> = s.shots().iter().map(|s| s.t).collect();
+        assert_eq!(times, vec![0.5, 12.0, 22.5]);
+        let rejected = s.take_rejected();
+        assert_eq!(rejected.len(), 2);
+        assert!(matches!(rejected[0], (4.0, Rejection::TooSoon(dt)) if (dt - 3.5).abs() < 1e-9));
+        // Shot key: always counts.
+        s.push_shot(23.0);
+        frames(&mut s, 31.01, 32.0, |_| Some([0.0, 0.0]));
+        assert_eq!(s.shots().len(), 4);
+    }
+
+    #[test]
+    fn without_rules_every_shot_counts() {
+        let mut s = ruled(false, 0.0);
+        frames(&mut s, 0.0, 2.0, |_| None);
+        s.push_checked_shot(0.5);
+        s.push_checked_shot(0.9);
+        frames(&mut s, 2.01, 3.0, |_| None);
+        assert_eq!(s.shots().len(), 2);
     }
 }

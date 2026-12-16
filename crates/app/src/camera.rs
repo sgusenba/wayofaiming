@@ -158,7 +158,8 @@ fn run_demo(tx: &Sender<Event>, repaint: &dyn Fn(), stop: &AtomicBool) -> Result
             break;
         }
         if t >= next_shot {
-            let _ = tx.send(Event::Shot { t });
+            // Demo shots come every 4 s: not held to the shot rules.
+            let _ = tx.send(Event::Shot { t, checked: false });
             next_shot = t + 4.0;
         }
         repaint();

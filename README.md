@@ -134,6 +134,21 @@ first:
    key arrives (within one screen frame), so it is a little less exact than
    the microphone. The program window must have focus.
 
+## Shot rules (against false shots)
+
+Cocking, reloading or putting the gun down can click just like the trigger.
+Under *Camera & microphone* two rules decide whether a sound from the
+microphone counts as a shot:
+
+- **Only count shots while aiming at the target** (on by default): the aim
+  must be on the target face at the sound and for most of the second
+  before it. With the gun lowered or the target out of view, nothing counts.
+- **Min. time between shots** (default 10 s, 0 = off): a sound sooner than
+  this after the last shot does not count.
+
+Sounds that don't count are listed in the status lines with the reason.
+The shot key always counts.
+
 ## Learned trigger sound (against false shots)
 
 The microphone alone cannot tell a trigger click from a cable knock: both
@@ -167,6 +182,10 @@ off (all sounds reach the same level and stay there, or hit full scale), so
 the trigger is hard to tell apart from other sounds. Lower the microphone
 level, or switch off *Audio enhancements* / automatic gain for the
 microphone in the Windows sound settings.
+
+If your trigger makes different sounds from shot to shot (e.g. sometimes a
+click, sometimes a dull thump), the learned sound ignores real shots: then
+switch *Only count the learned trigger sound* off and rely on the shot rules.
 
 Works best with the microphone close to the trigger (clip-on or contact
 mic), where a cable knock is much quieter than the click. If the two sound
