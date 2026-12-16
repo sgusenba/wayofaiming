@@ -1,11 +1,23 @@
 //! Real sounds sent in from a dry-fire session (16 Dec 2026), exported with
 //! "Save last sounds (WAV)": file names say whether the app counted each as
-//! a shot. The shots are trigger releases; the ignored ones are dull thumps
-//! of handling the gun. The microphone limited every sound at about 70 %.
+//! a shot. The microphone limited every sound at about 70 %.
+//!
+//! The shooter marked [`NOT_TRIGGER`] as false triggers. Five of them were
+//! counted as shots (1, 5, 10, 13, 30) and sound just like the real trigger
+//! releases (same ringing at about 1.2, 1.8 and 2.8 kHz): the sound alone
+//! can't tell them apart, so they are left out here. The ignored sounds are
+//! dull thumps (mostly below 150 Hz).
 
 use std::path::PathBuf;
 
 use wayofaiming_core::sound::{self, SoundModel, CLIP_PRE, PRE, WINDOW};
+
+/// Recordings the shooter marked as not a trigger release.
+const NOT_TRIGGER: [usize; 7] = [1, 2, 5, 8, 10, 13, 30];
+
+fn number(name: &str) -> usize {
+    name[..2].parse().unwrap()
+}
 
 /// (name, samples, rate) of every recording.
 fn recordings() -> Vec<(String, Vec<f32>, f64)> {
@@ -34,10 +46,14 @@ fn fingerprint(clip: &[f32], rate: f64) -> Vec<f32> {
 fn thumps_score_far_below_trigger_clicks() {
     let rec = recordings();
     assert_eq!(rec.len(), 30);
-    // No. 12 was ignored but sounds like a short trigger click with an echo;
-    // it may have been a real shot, so it is left out.
-    let fps: Vec<(bool, Vec<f32>)> =
-        rec.iter().filter(|(n, _, _)| !n.starts_with("12-")).map(|(n, c, r)| (n.contains("shot"), fingerprint(c, *r))).collect();
+    // No. 12 was ignored but sounds like a short trigger click with an echo,
+    // so it is left out too.
+    let fps: Vec<(bool, Vec<f32>)> = rec
+        .iter()
+        .filter(|(n, _, _)| number(n) != 12 && !(n.contains("shot") && NOT_TRIGGER.contains(&number(n))))
+        .map(|(n, c, r)| (n.contains("shot"), fingerprint(c, *r)))
+        .collect();
+    assert_eq!(fps.iter().filter(|(shot, _)| *shot).count(), 14);
     let mut model = SoundModel::default();
     for (_, f) in fps.iter().filter(|(shot, _)| *shot).take(10) {
         model.add_click(f.clone());
