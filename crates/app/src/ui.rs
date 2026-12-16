@@ -171,6 +171,8 @@ pub struct App {
     /// Waiting for the user to press the key to use as shot key.
     learning_key: bool,
     audio_level: f32,
+    /// Level (0..1) at which the microphone cuts loud sounds off, if it does.
+    overdrive: Option<f32>,
     status: Vec<String>,
     fps: FpsCounter,
     update: UpdateState,
@@ -240,6 +242,7 @@ impl App {
             aim_before_calibration: [0.5, 0.5],
             learning_key: false,
             audio_level: 0.0,
+            overdrive: None,
             status: Vec::new(),
             fps: FpsCounter::default(),
             update: UpdateState::Idle,
@@ -609,6 +612,12 @@ impl App {
         if self.sounds.len() > RECENT_SOUNDS {
             self.sounds.pop_front();
         }
+        let rate = self.sounds.back().map_or(48_000.0, |s| f64::from(s.report.rate));
+        let overdrive = sound::overdrive(self.sounds.iter().map(|s| s.report.clip.as_slice()), rate);
+        if overdrive.is_some() && self.overdrive.is_none() {
+            self.log("Microphone overdriven: loud sounds are cut off (see Level)");
+        }
+        self.overdrive = overdrive;
         if label == "ignored" {
             if let Some(v) = verdict {
                 self.log(format!("Noise ignored (trigger match {:.0} %)", v.trigger));
@@ -674,6 +683,9 @@ impl App {
         } else {
             "Not learned. Teach it to tell the trigger from cable knocks and other noises.".to_string()
         });
+        if m.is_legacy() {
+            ui.small("Learned with an older version. It still works; learn the trigger (and noises) again to also use the low tones (below 150 Hz), which tell handling thumps apart better.");
+        }
         let trained = m.is_trained();
         let has_noises = !m.noises.is_empty();
         ui.horizontal_wrapped(|ui| {
@@ -1044,6 +1056,21 @@ impl App {
         });
         // Peak-hold meter that decays each frame.
         self.audio_level *= 0.9;
+        if let Some(level) = self.overdrive {
+            let how = if level >= 0.99 {
+                "Sounds hit full scale and are clipped.".to_string()
+            } else {
+                format!("Sounds are cut off at about {:.0} % (a limiter or automatic gain).", level * 100.0)
+            };
+            ui.colored_label(
+                Color32::from_rgb(240, 120, 40),
+                format!(
+                    "Microphone overdriven. {how} The trigger sound can't be told apart well. \
+                     Lower the microphone level, or switch off \"Audio enhancements\" / automatic gain \
+                     in the Windows sound settings (Microphone → Properties)."
+                ),
+            );
+        }
 
         let mut thr = self.threshold.get();
         let thr_changed = ui

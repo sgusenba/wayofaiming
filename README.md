@@ -148,8 +148,10 @@ program can learn what your trigger sounds like:
    (knock the cable, put the gun down, …), then press *Done*. A sound that
    is more like these than like the trigger is ignored.
 
-Each sound's fingerprint is its spectral shape (energy in 9 frequency bands,
-independent of loudness), how fast it decays and its level. *min. match*
+Each sound's fingerprint is its spectral shape (energy in 10 frequency bands,
+independent of loudness; the lowest, below 150 Hz, catches the dull thumps of
+handling the gun), how fast it decays and its level. Sounds learned with an
+older version (9 bands) keep working; learn them again to use the low band. *min. match*
 sets how similar a sound must be (higher: fewer false shots, but a real
 shot may be missed). The side panel shows the match of the last sound;
 ignored noises are listed in the status lines. The shot time is still the
@@ -159,6 +161,12 @@ stored in the profile, so each gun can have its own.
 *Save last … sounds (WAV)* writes the most recent sounds (shots, ignored
 noises, taught examples) into a folder in Documents, to check them or send
 them in for improving the detection.
+
+If the side panel says **Microphone overdriven**, loud sounds are being cut
+off (all sounds reach the same level and stay there, or hit full scale), so
+the trigger is hard to tell apart from other sounds. Lower the microphone
+level, or switch off *Audio enhancements* / automatic gain for the
+microphone in the Windows sound settings.
 
 Works best with the microphone close to the trigger (clip-on or contact
 mic), where a cable knock is much quieter than the click. If the two sound

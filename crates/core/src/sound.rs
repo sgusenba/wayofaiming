@@ -4,7 +4,8 @@
 //! Every sound loud enough for the shot detector is cut out of the
 //! microphone signal. Its fingerprint is the spectral shape (share of the
 //! energy in a few frequency bands, independent of loudness), how fast it
-//! decays, and its peak level. The shooter teaches a few trigger clicks
+//! decays, and its peak level. The lowest band (below 150 Hz) catches the
+//! dull thumps of handling the gun, which a trigger click hardly has. The shooter teaches a few trigger clicks
 //! and, optionally, the noises that caused false shots; a new sound counts
 //! as a shot only if it is close enough to the trigger clicks and closer to
 //! them than to the noises.
@@ -22,13 +23,32 @@ pub const CLIP_PRE: f64 = 0.02;
 pub const CLIP_POST: f64 = 0.08;
 
 /// Band edges (Hz) of the spectral fingerprint.
-const BAND_EDGES: [f64; 10] = [150.0, 400.0, 800.0, 1500.0, 2500.0, 4000.0, 6000.0, 9000.0, 13000.0, 20000.0];
+const BAND_EDGES: [f64; 11] = [20.0, 150.0, 400.0, 800.0, 1500.0, 2500.0, 4000.0, 6000.0, 9000.0, 13000.0, 20000.0];
 const BANDS: usize = BAND_EDGES.len() - 1;
 /// Fingerprint length: band shares, decay, level.
 pub const FEATURES: usize = BANDS + 2;
 /// Smallest spread assumed per feature, so a few very similar examples
 /// don't make the comparison absurdly strict.
-const MIN_STD: [f32; FEATURES] = [0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.8];
+/// Bands and decay: 0.35; level (last feature): 0.8.
+fn min_std(i: usize, len: usize) -> f32 {
+    if i + 1 == len { 0.8 } else { 0.35 }
+}
+/// Fingerprint length of older versions, which had no band below 150 Hz.
+/// Examples learned with them still work: they are compared without that band.
+pub const LEGACY_FEATURES: usize = FEATURES - 1;
+
+/// The fingerprint as older versions computed it (without the band below
+/// 150 Hz; the other band shares rescaled to sum to 1).
+pub fn legacy(f: &[f32]) -> Vec<f32> {
+    if f.len() != FEATURES {
+        return f.to_vec();
+    }
+    let shares: Vec<f64> = f[..BANDS].iter().map(|v| (f64::from(*v).exp() - 0.01).max(0.0)).collect();
+    let rest: f64 = shares[1..].iter().sum::<f64>() + 1e-12;
+    let mut out: Vec<f32> = shares[1..].iter().map(|s| (s / rest + 0.01).ln() as f32).collect();
+    out.extend_from_slice(&f[BANDS..]);
+    out
+}
 /// Trigger clicks needed before the learned sound can be used.
 pub const MIN_CLICKS: usize = 3;
 /// Examples kept per kind (oldest dropped).
@@ -92,13 +112,14 @@ impl Stats {
         if n == 0 {
             return None;
         }
-        let mut mean = vec![0.0f32; FEATURES];
+        let n_f = examples[0].len();
+        let mut mean = vec![0.0f32; n_f];
         for e in examples {
             for (m, v) in mean.iter_mut().zip(e) {
                 *m += v / n as f32;
             }
         }
-        let mut std = [0.0f32; FEATURES];
+        let mut std = vec![0.0f32; n_f];
         if n > 1 {
             for e in examples {
                 for ((s, v), m) in std.iter_mut().zip(e).zip(&mean) {
@@ -106,14 +127,14 @@ impl Stats {
                 }
             }
         }
-        let std = std.iter().zip(MIN_STD).map(|(v, min)| v.sqrt().max(min)).collect();
+        let std = std.iter().enumerate().map(|(i, v)| v.sqrt().max(min_std(i, n_f))).collect();
         Some(Self { mean, std })
     }
 
     /// Similarity 0..100 %: 100 for the mean, 50 % at two standard
     /// deviations on average.
     fn similarity(&self, f: &[f32]) -> f32 {
-        let d: f32 = f.iter().zip(&self.mean).zip(&self.std).map(|((v, m), s)| ((v - m) / s).powi(2)).sum::<f32>() / FEATURES as f32;
+        let d: f32 = f.iter().zip(&self.mean).zip(&self.std).map(|((v, m), s)| ((v - m) / s).powi(2)).sum::<f32>() / self.mean.len() as f32;
         100.0 * 0.5f32.powf(d / 4.0)
     }
 }
@@ -140,7 +161,13 @@ pub struct SoundModel {
 
 impl SoundModel {
     pub fn is_trained(&self) -> bool {
-        self.clicks.len() >= MIN_CLICKS
+        self.clicks.iter().filter(|c| usable(c)).count() >= MIN_CLICKS
+    }
+
+    /// Whether some examples were learned by an older version (without the
+    /// band below 150 Hz). They still work; teaching again uses the band.
+    pub fn is_legacy(&self) -> bool {
+        self.clicks.iter().chain(&self.noises).any(|e| e.len() == LEGACY_FEATURES)
     }
 
     fn add(list: &mut Vec<Vec<f32>>, f: Vec<f32>) {
@@ -165,11 +192,70 @@ impl SoundModel {
         if !self.is_trained() || f.len() != FEATURES {
             return None;
         }
-        let trigger = Stats::of(&self.clicks)?.similarity(f);
-        let noise = Stats::of(&self.noises).map(|s| s.similarity(f));
+        let trigger = compare(&self.clicks, f)?;
+        let noise = compare(&self.noises, f);
         let accepted = trigger >= min_match && noise.is_none_or(|n| trigger > n);
         Some(Verdict { trigger, noise, accepted })
     }
+}
+
+fn usable(e: &[f32]) -> bool {
+    e.len() == FEATURES || e.len() == LEGACY_FEATURES
+}
+
+/// Similarity of `f` (a current fingerprint) to `examples`. If any example
+/// is from an older version, all are compared the old way.
+fn compare(examples: &[Vec<f32>], f: &[f32]) -> Option<f32> {
+    let examples: Vec<&Vec<f32>> = examples.iter().filter(|e| usable(e)).collect();
+    if examples.iter().any(|e| e.len() == LEGACY_FEATURES) {
+        let old: Vec<Vec<f32>> = examples.iter().map(|e| legacy(e)).collect();
+        Stats::of(&old).map(|s| s.similarity(&legacy(f)))
+    } else {
+        let new: Vec<Vec<f32>> = examples.into_iter().cloned().collect();
+        Stats::of(&new).map(|s| s.similarity(f))
+    }
+}
+
+/// Recent sounds needed to judge whether the microphone limits the level.
+pub const OVERDRIVE_SOUNDS: usize = 6;
+
+/// Whether the microphone (or Windows' "audio enhancements" / automatic
+/// gain) cuts loud sounds off. Returns the level (0..1 of full scale) the
+/// sounds are cut at, from recent sound clips, newest last.
+///
+/// Hard clipping: a recent sound has several samples at full scale.
+/// A limiter: different sounds all peak at nearly the same level and stay
+/// there for milliseconds instead of decaying (a click peaks for well
+/// under a millisecond).
+pub fn overdrive<'a>(clips: impl IntoIterator<Item = &'a [f32]>, rate: f64) -> Option<f32> {
+    let clips: Vec<&[f32]> = clips.into_iter().collect();
+    let recent = &clips[clips.len().saturating_sub(10)..];
+    let peak = |c: &[f32]| c.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    if recent.iter().rev().take(5).any(|c| c.iter().filter(|v| v.abs() >= 0.99).count() >= 3) {
+        return Some(1.0);
+    }
+    let loud: Vec<&[f32]> = recent.iter().copied().filter(|c| peak(c) >= 0.1).collect();
+    if loud.len() < OVERDRIVE_SOUNDS {
+        return None;
+    }
+    let peaks: Vec<f32> = loud.iter().map(|c| peak(c)).collect();
+    let (lo, hi) = peaks.iter().fold((f32::MAX, 0.0f32), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+    if hi > 1.25 * lo {
+        return None;
+    }
+    // Milliseconds each sound stays within 10 % of its peak.
+    let ms = ((rate / 1000.0) as usize).max(1);
+    let mut held: Vec<usize> = loud
+        .iter()
+        .zip(&peaks)
+        .map(|(c, p)| c.chunks(ms).filter(|w| w.iter().any(|v| v.abs() >= 0.9 * p)).count())
+        .collect();
+    held.sort_unstable();
+    (held[held.len() / 2] >= 3).then(|| {
+        let mut p = peaks;
+        p.sort_by(f32::total_cmp);
+        p[p.len() / 2]
+    })
 }
 
 /// A sound cut out of the microphone signal.
@@ -313,8 +399,8 @@ mod tests {
         let k = features(&knock(0.3, &mut seed), SR);
         assert_eq!(c.len(), FEATURES);
         // Click energy sits in the 6-9 kHz band, the knock's in 400-800 Hz.
-        assert!(c[6] > k[6] + 2.0, "{c:?} {k:?}");
-        assert!(k[1] > c[1] + 2.0, "{c:?} {k:?}");
+        assert!(c[7] > k[7] + 2.0, "{c:?} {k:?}");
+        assert!(k[2] > c[2] + 2.0, "{c:?} {k:?}");
         // The knock rings longer.
         assert!(k[BANDS] > c[BANDS] + 1.0);
     }
@@ -348,6 +434,96 @@ mod tests {
         let v = m.verdict(&knock_f, 0.0).unwrap();
         assert!(!v.accepted && v.noise.unwrap() > v.trigger, "{v:?}");
         assert!(m.verdict(&features(&click(0.3, &mut seed), SR), 0.0).unwrap().accepted);
+    }
+
+    /// A thump: low tone (~60 Hz), as from handling the gun.
+    fn thump(amp: f32, seed: &mut u32) -> Vec<f32> {
+        let n = ((PRE + WINDOW) * SR) as usize;
+        let on = (PRE * SR) as usize;
+        (0..n)
+            .map(|i| {
+                if i < on {
+                    return 0.002 * rng(seed);
+                }
+                let k = (i - on) as f32;
+                amp * (-k / 400.0).exp() * (2.0 * std::f32::consts::PI * 60.0 * k / SR as f32).sin() + 0.002 * rng(seed)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn low_band_catches_thumps() {
+        let mut seed = 21;
+        let t = features(&thump(0.3, &mut seed), SR);
+        let c = features(&click(0.3, &mut seed), SR);
+        assert!(t[0] > -1.0, "most energy below 150 Hz: {t:?}");
+        assert!(c[0] < -4.0, "{c:?}");
+    }
+
+    #[test]
+    fn legacy_matches_the_old_fingerprint() {
+        let mut seed = 2;
+        let f = features(&knock(0.3, &mut seed), SR);
+        let old = legacy(&f);
+        assert_eq!(old.len(), LEGACY_FEATURES);
+        // Old band shares (150 Hz up) sum to 1 again.
+        let sum: f64 = old[..BANDS - 1].iter().map(|v| f64::from(*v).exp() - 0.01).sum();
+        assert!((sum - 1.0).abs() < 1e-3, "{sum}");
+        assert_eq!(&old[BANDS - 1..], &f[BANDS..]);
+    }
+
+    #[test]
+    fn model_learned_by_older_version_still_works() {
+        let mut seed = 13;
+        let mut m = SoundModel::default();
+        for amp in [0.2, 0.3, 0.25, 0.35] {
+            m.clicks.push(legacy(&features(&click(amp, &mut seed), SR)));
+        }
+        assert!(m.is_trained() && m.is_legacy());
+        let v = m.verdict(&features(&click(0.28, &mut seed), SR), 50.0).unwrap();
+        assert!(v.accepted && v.trigger > 70.0, "{v:?}");
+        assert!(!m.verdict(&features(&knock(0.3, &mut seed), SR), 50.0).unwrap().accepted);
+        // New noises next to old clicks.
+        m.add_noise(features(&knock(0.3, &mut seed), SR));
+        assert!(!m.verdict(&features(&knock(0.25, &mut seed), SR), 0.0).unwrap().accepted);
+        // Teaching the clicks again drops the old ones.
+        m.clicks.clear();
+        m.noises.clear();
+        for _ in 0..3 {
+            m.add_click(features(&click(0.3, &mut seed), SR));
+        }
+        assert!(!m.is_legacy());
+    }
+
+    /// A ringing click squashed by a limiter at `limit`.
+    fn limited(amp: f32, limit: f32, seed: &mut u32) -> Vec<f32> {
+        let n = (0.1 * SR) as usize;
+        (0..n)
+            .map(|k| {
+                let v = amp * (-(k as f32) / 2000.0).exp() * (2.0 * std::f32::consts::PI * 1200.0 * k as f32 / SR as f32).sin();
+                (v.clamp(-limit, limit) + 0.002 * rng(seed)).clamp(-1.0, 1.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overdrive_spots_limiter_and_clipping() {
+        let mut seed = 17;
+        let clips: Vec<Vec<f32>> = (0..8).map(|i| limited(1.0 + i as f32 * 0.5, 0.7, &mut seed)).collect();
+        let got = overdrive(clips.iter().map(Vec::as_slice), SR).unwrap();
+        assert!((got - 0.7).abs() < 0.02, "{got}");
+        // Too few sounds to tell.
+        assert!(overdrive(clips[..4].iter().map(Vec::as_slice), SR).is_none());
+        // Plain clicks of different loudness: fine.
+        let clicks: Vec<Vec<f32>> = (0..8).map(|i| click(0.2 + i as f32 * 0.05, &mut seed)).collect();
+        assert!(overdrive(clicks.iter().map(Vec::as_slice), SR).is_none());
+        // Same loudness, but they decay at once: fine.
+        let even: Vec<Vec<f32>> = (0..8).map(|_| click(0.5, &mut seed)).collect();
+        assert!(overdrive(even.iter().map(Vec::as_slice), SR).is_none());
+        // One sound at full scale is enough.
+        let mut hard = clicks.clone();
+        hard.push(limited(3.0, 1.0, &mut seed));
+        assert_eq!(overdrive(hard.iter().map(Vec::as_slice), SR), Some(1.0));
     }
 
     #[test]
