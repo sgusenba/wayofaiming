@@ -19,7 +19,7 @@ fn recordings() -> Vec<(String, Vec<f32>, f64)> {
             // 16-bit mono PCM with a 44-byte header, as wav_bytes writes it.
             assert_eq!(&b[0..4], b"RIFF");
             let rate = f64::from(u32::from_le_bytes([b[24], b[25], b[26], b[27]]));
-            let samples = b[44..].chunks_exact(2).map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32767.0).collect();
+            let samples = b[44..].as_chunks::<2>().0.iter().map(|s| f32::from(i16::from_le_bytes(*s)) / 32767.0).collect();
             (p.file_stem().unwrap().to_string_lossy().into_owned(), samples, rate)
         })
         .collect()
