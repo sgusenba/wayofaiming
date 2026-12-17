@@ -157,8 +157,8 @@ program can learn what your trigger sounds like:
 
 1. Set the *shot threshold* so the trigger click crosses the white line.
 2. **Learn trigger**: release the trigger 5 times, about a second apart.
-   From then on only sounds that match it count as shots (*Only count the
-   learned trigger sound*).
+   Then switch on *Only count the learned trigger sound* (off by default):
+   from then on only sounds that match it count as shots.
 3. **Learn noises** (recommended): make the noises that caused false shots
    (knock the cable, put the gun down, …), then press *Done*. A sound that
    is more like these than like the trigger is ignored.
