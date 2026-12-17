@@ -662,10 +662,9 @@ impl App {
         if let Some(t) = &self.teach {
             if !t.noise && t.got >= TEACH_CLICKS {
                 self.teach = None;
-                self.settings.trigger_filter = true;
                 self.save_settings();
                 self.apply_sound();
-                self.log("Trigger sound learned; only matching sounds count as shots now");
+                self.log("Trigger sound learned. To count only matching sounds, switch on \"Only count the learned trigger sound\"");
             }
         }
     }

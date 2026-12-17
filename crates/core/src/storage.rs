@@ -204,6 +204,11 @@ pub struct Settings {
     pub only_on_target: bool,
     /// Seconds a microphone shot must come after the last shot (0: off).
     pub min_shot_interval: f64,
+    /// Set once the learned-sound filter was switched off in these settings
+    /// and their profiles (it used to switch on by itself after learning).
+    /// Missing in older settings files, so there it reads as `false`.
+    #[serde(default)]
+    pub trigger_filter_reset: bool,
 }
 
 /// Allowed range of [`Settings::min_shot_interval`] (s).
@@ -298,6 +303,7 @@ impl Default for Settings {
             mark_size: 0.0,
             only_on_target: true,
             min_shot_interval: 10.0,
+            trigger_filter_reset: true,
         }
     }
 }
@@ -396,7 +402,25 @@ impl Settings {
 pub fn load_settings(path: &Path) -> Settings {
     let mut s: Settings = fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     s.clamp_traces();
+    s.reset_trigger_filter_once();
     s
+}
+
+impl Settings {
+    /// The learned trigger sound used to switch itself on after learning,
+    /// and it ignores real shots when the trigger doesn't always sound the
+    /// same. It is off by default now: switch it off once in settings saved
+    /// before, profiles included. Later choices are kept.
+    fn reset_trigger_filter_once(&mut self) {
+        if self.trigger_filter_reset {
+            return;
+        }
+        self.trigger_filter = false;
+        for p in &mut self.profiles {
+            p.trigger_filter = false;
+        }
+        self.trigger_filter_reset = true;
+    }
 }
 
 pub fn save_settings(path: &Path, settings: &Settings) -> Result<(), StorageError> {
@@ -410,6 +434,33 @@ pub fn save_settings(path: &Path, settings: &Settings) -> Result<(), StorageErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learned_sound_filter_is_switched_off_once() {
+        let dir = temp_dir("filter-reset");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // Settings saved by an older version: filter on, also in a profile.
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        let obj = old.as_object_mut().unwrap();
+        obj.remove("trigger_filter_reset");
+        obj.insert("trigger_filter".into(), true.into());
+        let mut profile = serde_json::to_value(Profile::default()).unwrap();
+        profile["name"] = "gun".into();
+        profile["trigger_filter"] = true.into();
+        obj.insert("profiles".into(), vec![profile].into());
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let mut s = load_settings(&path);
+        assert!(!s.trigger_filter && !s.profiles[0].trigger_filter && s.trigger_filter_reset);
+        // Switched on again by the user: stays on.
+        s.trigger_filter = true;
+        save_settings(&path, &s).unwrap();
+        assert!(load_settings(&path).trigger_filter);
+        // New settings: off.
+        assert!(!load_settings(&dir.join("missing.json")).trigger_filter);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("wayofaiming-test-{name}-{}", std::process::id()));
