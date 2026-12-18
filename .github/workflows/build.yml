@@ -51,8 +51,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # On main the tags are needed to find the last released version.
-          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 0 || 1 }}
+          # Full history with tags: on main they are needed to find the last
+          # released version. (Not a `cond && 0 || 1` expression: 0 counts
+          # as false there, so it always gave 1, a clone without tags.)
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
