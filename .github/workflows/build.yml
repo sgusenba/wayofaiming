@@ -4,10 +4,12 @@ name: build
 #
 # - test + build: every push and pull request.
 # - release: after test and build succeed on a push to main (i.e. a merged
-#   pull request), take the next version (last vX.Y.Z tag, patch + 1),
-#   build the exe with it, and publish a GitHub release tagged vX.Y.Z on
-#   the merged commit. Nothing is pushed to main, so branch rules don't
-#   get in the way. The program's updater installs the newest release.
+#   pull request), publish a GitHub release tagged vX.Y.Z on the merged
+#   commit. On main the build job already takes the next version (last
+#   vX.Y.Z tag, patch + 1) and builds the exe with it, so the release job
+#   only packages and publishes that exe instead of compiling it again.
+#   Nothing is pushed to main, so branch rules don't get in the way. The
+#   program's updater installs the newest release.
 
 on:
   push:
@@ -20,6 +22,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+
+# On main: one run at a time, in merge order, never cancelled, because the
+# build job picks the next version from the tags and the release job
+# publishes it. Elsewhere a new push cancels the outdated run of its branch.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'release' || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -35,36 +44,15 @@ jobs:
 
   build:
     runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p wayofaiming
-      - name: Package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/wayofaiming.exe dist/
-          Copy-Item README.md dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wayofaiming-windows-x64
-          path: dist/
-
-  release:
-    needs: [test, build]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: windows-latest
-    permissions:
-      contents: write # create the tag and the release
-    # One release at a time, in merge order; never cancel a running one.
-    concurrency:
-      group: release
-      cancel-in-progress: false
+    env:
+      IS_RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # tags are needed to find the last released version
+          # On main the tags are needed to find the last released version.
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 0 || 1 }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -73,6 +61,7 @@ jobs:
       # Cargo.toml was raised by hand above it (e.g. to 0.2.0), then that.
       - name: Next version
         id: version
+        if: env.IS_RELEASE == 'true'
         shell: bash
         run: |
           cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
@@ -91,14 +80,35 @@ jobs:
           echo "version=$next" >> "$GITHUB_OUTPUT"
 
       - run: cargo build --release -p wayofaiming
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/wayofaiming.exe dist/
+          Copy-Item README.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wayofaiming-windows-x64
+          path: dist/
+
+  release:
+    needs: [test, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the tag and the release
+    steps:
+      # The exe the build job made with the release version: no second build.
+      - uses: actions/download-artifact@v4
+        with:
+          name: wayofaiming-windows-x64
+          path: dist
 
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist, release | Out-Null
-          Copy-Item target/release/wayofaiming.exe dist/
-          Copy-Item target/release/wayofaiming.exe release/
-          Copy-Item README.md dist/
+          New-Item -ItemType Directory release | Out-Null
+          Copy-Item dist/wayofaiming.exe release/
           Compress-Archive -Path dist/* -DestinationPath release/wayofaiming-windows-x64.zip
           $hash = (Get-FileHash release/wayofaiming.exe -Algorithm SHA256).Hash.ToLower()
           Set-Content -NoNewline -Path release/wayofaiming.exe.sha256 -Value "$hash  wayofaiming.exe"
@@ -108,8 +118,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
+          test -n "$VERSION" || { echo "build job gave no version"; exit 1; }
           gh release create "v$VERSION" \
             --target "$GITHUB_SHA" \
             --title "wayofaiming $VERSION" \
